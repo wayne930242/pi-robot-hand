@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.8.2
+
+- `secret_drop`: a value whose apply failed, or that was staged and never applied (aborted), stops being redacted when its call ends, unless something applied earlier holds the same value; the failure text is redacted before that. Before, a rejected value stayed in the session's redactor until pi reloaded, so a password the user tried that was an ordinary word (field case: an organisation's name, refused by the directory for its complexity) turned that word into `[REDACTED]` in every later tool result and message of the session, and the agent copied the placeholder into paths and slips.
+
 ## 0.8.1
 
 - `robot_hand` with `kind: "pi"`: after the user puts the command in the prompt (`/reload` and other pi commands run only while pi is idle), the agent's run stops at the end of the current turn, and any other tool call until then is blocked and told to end the turn. Before, `terminate` stopped the run only when every tool in the batch also terminated, so a parallel tool call kept the agent working and `/reload` could not run. The hold ends with the run.
