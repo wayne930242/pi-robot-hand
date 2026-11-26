@@ -68,3 +68,49 @@ test("the redaction channel answers during emit, ignores malformed requests, and
 	stop();
 	assert.equal(redactThrough(events, "abc s3cret-value"), "abc s3cret-value");
 });
+
+test("a value whose apply failed stops being redacted once its error is redacted, so a rejected password that is an ordinary word does not hide that word all session", async () => {
+	const agentDir = realpathSync(mkdtempSync(join(tmpdir(), "robot-hand-agent-")));
+	process.env.PI_CODING_AGENT_DIR = agentDir;
+	const events = createEventBus();
+	let tool: ToolDefinition | undefined;
+	secretDrop({ registerTool: (definition: ToolDefinition) => (tool = definition), registerCommand: () => {}, on: () => {}, events } as unknown as ExtensionAPI);
+	let value = "acmecorp";
+	let outcome: { ok: boolean; message: string } = { ok: false, message: "" };
+	let editor = "";
+	const ctx = {
+		hasUI: true,
+		mode: "tui",
+		cwd: agentDir,
+		ui: {
+			custom: async () => ({ kind: "secret", value }),
+			getEditorText: () => editor,
+			setEditorText: (text: string) => {
+				editor = text;
+				const staged = text.match(/--from (\S+)/)?.[1];
+				if (staged) writeFileSync(`${resolve(agentDir, staged)}.result`, JSON.stringify(outcome));
+			},
+			notify: () => {},
+		},
+	} as unknown as ExtensionContext;
+	const params = { label: "Bot password", instructions: ["Type it"], format: "command", command: "create-user --password-file {secret}" };
+
+	outcome = { ok: false, message: `command exited 1: password ${value} is too weak` };
+	await assert.rejects(tool!.execute("call-1", params as never, undefined, undefined, ctx), (error: Error) => {
+		assert.match(error.message, /password \[REDACTED\] is too weak/, "the failure text never shows the value");
+		return true;
+	});
+	assert.equal(redactThrough(events, "car: acmecorp-framework"), "car: acmecorp-framework");
+
+	// An applied value stays redacted, and a later failed call of the same value does not drop it.
+	outcome = { ok: true, message: "created" };
+	await tool!.execute("call-2", params as never, undefined, undefined, ctx);
+	outcome = { ok: false, message: "exists" };
+	await assert.rejects(tool!.execute("call-3", params as never, undefined, undefined, ctx));
+	assert.equal(redactThrough(events, "car: acmecorp-framework"), "car: [REDACTED]-framework");
+
+	// A failed call of another value leaves the applied one redacted.
+	value = "other-weak-1";
+	await assert.rejects(tool!.execute("call-4", params as never, undefined, undefined, ctx));
+	assert.equal(redactThrough(events, "acmecorp other-weak-1"), "[REDACTED] other-weak-1");
+});

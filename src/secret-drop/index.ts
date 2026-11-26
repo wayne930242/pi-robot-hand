@@ -151,6 +151,8 @@ export default function secretDrop(pi: ExtensionAPI) {
 	const redactor = new Redactor();
 	// Values fed to a command reach no file, so no registry entry brings them back after a clear.
 	const commandValues = new Set<string>();
+	// Values staged by calls still running, kept when an unapplied value is dropped.
+	const staging = new Set<string>();
 	serveRedaction(pi.events, redactor);
 
 	const isProtected = (path: string): boolean => {
@@ -230,6 +232,10 @@ export default function secretDrop(pi: ExtensionAPI) {
 			onUpdate?.({ content: [{ type: "text", text: "Waiting for the user to enter the secret..." }], details });
 			pi.events.emit("herdr:blocked", { active: true, label: "Waiting for secret input" });
 			let draft: string | undefined;
+			// A value that was never applied protects nothing: once its call ends it stops being redacted,
+			// unless something applied earlier holds the same value.
+			let unapplied: string | undefined;
+			let stagedValue: string | undefined;
 			try {
 				const choice = await ctx.ui.custom<DialogResult | null>(
 					(tui, theme, _keybindings, done) => {
@@ -271,7 +277,10 @@ export default function secretDrop(pi: ExtensionAPI) {
 				}
 				const value = choice.value;
 
+				if (!redactor.has(value)) unapplied = value;
 				redactor.add(value);
+				staging.add(value);
+				stagedValue = value;
 				if (plan.format === "exec") commandValues.add(value);
 				await stageSecret(staged, value, stagingDir);
 				draft = ctx.ui.getEditorText();
@@ -290,8 +299,11 @@ export default function secretDrop(pi: ExtensionAPI) {
 					};
 				}
 				if (!result.ok) {
-					throw new Error(`Apply failed: ${result.message}. The staged value was discarded; call secret_drop again to retry.`);
+					throw new Error(
+						redactor.redactText(`Apply failed: ${result.message}. The staged value was discarded; call secret_drop again to retry.`),
+					);
 				}
+				unapplied = undefined;
 				if (plan.format === "placement") {
 					await registry.upsert({
 						path: plan.destination,
@@ -308,6 +320,13 @@ export default function secretDrop(pi: ExtensionAPI) {
 			} finally {
 				pi.events.emit("herdr:blocked", { active: false });
 				await discardStaged(staged);
+				if (stagedValue !== undefined) staging.delete(stagedValue);
+				if (unapplied !== undefined) {
+					commandValues.delete(unapplied);
+					redactor.clear();
+					for (const kept of [...commandValues, ...staging]) redactor.add(kept);
+					await reloadSecrets().catch(() => undefined);
+				}
 				if (draft !== undefined && ctx.ui.getEditorText() === command) ctx.ui.setEditorText(draft);
 			}
 		},
@@ -348,7 +367,7 @@ export default function secretDrop(pi: ExtensionAPI) {
 				}
 				const removed = await registry.forget(canonicalPath(target, ctx.cwd));
 				redactor.clear();
-				for (const value of commandValues) redactor.add(value);
+				for (const value of [...commandValues, ...staging]) redactor.add(value);
 				await reloadSecrets();
 				ctx.ui.notify(removed > 0 ? `No longer protecting ${target}` : `${target} is not protected`, "info");
 				return;

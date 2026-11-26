@@ -24,6 +24,11 @@ export class Redactor {
 		}
 	}
 
+	/** Whether `secret` is already redacted as a whole. */
+	has(secret: string): boolean {
+		return this.values.has(secret);
+	}
+
 	get size(): number {
 		return this.values.size;
 	}
