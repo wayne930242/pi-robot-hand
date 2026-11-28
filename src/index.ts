@@ -7,7 +7,6 @@
  * carries what happened (see wait.ts).
  */
 
-import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -51,16 +50,17 @@ import { HandSelect, type Picked } from "./hand-select.ts";
 import { printable } from "./printable.ts";
 import { redactThrough } from "./secret-drop/redact.ts";
 import { dialogOptions } from "./secret-drop/secret-input.ts";
-import { checkRun, cleanup, type Exec, findShell, type HerdrRun, outcomeText, startRun } from "./herdr.ts";
+import { checkRun, cleanup, type Exec, findShell, type HerdrRun, outcomeText, retractRun, startRun } from "./herdr.ts";
 import { capturing, type PromptRun, promptRunText } from "./prompt-run.ts";
 import { closesWithTurn, deadline, loadWaitMs, REPORT_IT, waitWords } from "./wait.ts";
 
 /**
  * In a session that closes with its turn, how the wait after the hand-over ended: `ran` (the result carries the output),
- * `failed`, `noted` (the clipboard user's word), `not-run`, `timeout`, `message` (the user wrote instead), `running`
- * (still going when the wait ran out), `unknown`, or `aborted` (the turn was aborted; a main-session follow-up applies).
+ * `failed`, `noted` (the clipboard user's word), `not-run`, `timeout` (taken back from the prompt), `message` (the user
+ * wrote instead), `unknown`, or `aborted` (the turn was aborted; a main-session follow-up applies). A run that started
+ * is waited for to its end; `not-run` and `timeout` are said only when robot_hand's own take-back won.
  */
-type RunState = "waiting" | PromptRun["kind"] | "noted" | "not-run" | "running" | "unknown";
+type RunState = "waiting" | Exclude<PromptRun["kind"], "gone"> | "noted" | "not-run" | "unknown";
 
 interface Waited {
 	text: string;
@@ -86,6 +86,8 @@ interface HandDetails {
 
 export const HERDR_RESULT_TYPE = "robot-hand-herdr";
 export const WATCH_MS = 500;
+// How long one herdr call may take before robot_hand stops waiting for it.
+export const HERDR_TIMEOUT_MS = 10_000;
 // Every this many watch ticks, also check that the pane still exists.
 const PANE_CHECK_EVERY = 6;
 
@@ -117,7 +119,6 @@ const RUN_SHOWN: Record<RunState, { text: string; ok?: true; dim?: true }> = {
 	"not-run": { text: "Not run — taken back" },
 	timeout: { text: "Not run in time — taken back out of your prompt" },
 	message: { text: "You wrote instead — nothing ran" },
-	running: { text: "Still running when the wait ran out — its result will not reach the agent" },
 	unknown: { text: "Whether it ran is unknown" },
 	aborted: { text: "Turn aborted while the command waited" },
 };
@@ -155,8 +156,9 @@ export function createRobotHand(
 	agentDir: string = getAgentDir(),
 ) {
 	return function robotHand(pi: ExtensionAPI) {
-		const exec: Exec = async (args) => {
-			const result = await pi.exec(env.HERDR_BIN_PATH || "herdr", args);
+		const exec: Exec = async (args, options) => {
+			const result = await pi.exec(env.HERDR_BIN_PATH || "herdr", args, { timeout: HERDR_TIMEOUT_MS, ...(options?.signal ? { signal: options.signal } : {}) });
+			if (result.killed) throw new Error(options?.signal?.aborted ? "the call was cancelled" : `herdr did not answer within ${HERDR_TIMEOUT_MS / 1000} s`);
 			return { stdout: result.stdout, code: result.code };
 		};
 		const runs = new Map<string, { run: HerdrRun; ticks: number; busy: boolean }>();
@@ -252,8 +254,15 @@ export function createRobotHand(
 					if (limit.signal.aborted) end();
 					else limit.signal.addEventListener("abort", end, { once: true });
 				});
-				if (run.kind === "timeout" && ctx.ui.getEditorText() === text) ctx.ui.setEditorText(draft);
-				return { text: promptRunText(run, offer.command, waitMs), run: run.kind };
+				let ended = run;
+				if (run.kind === "timeout") {
+					// The prompt still holds the command, edited or not, when it holds a `!` line that is not the user's
+					// own draft. Taking it out now, in this tick, wins over any later Enter; anything else stays.
+					const now = ctx.ui.getEditorText();
+					if (now === text || (now.trimStart().startsWith("!") && now !== draft)) ctx.ui.setEditorText(draft);
+					else ended = { kind: "gone" };
+				}
+				return { text: promptRunText(ended, offer.command, waitMs), run: ended.kind === "gone" ? "unknown" : ended.kind };
 			} finally {
 				limit.dispose();
 			}
@@ -281,43 +290,49 @@ export function createRobotHand(
 			}
 		};
 
+		// Polls the pane until its run ends, the pane is lost, or `signal` aborts (undefined then).
+		const pollPane = async (run: HerdrRun, signal: AbortSignal): Promise<Waited | undefined> => {
+			for (let ticks = 1; ; ticks++) {
+				await sleep(WATCH_MS, undefined, { signal }).catch(() => undefined);
+				if (signal.aborted) return undefined;
+				let outcome: Awaited<ReturnType<typeof checkRun>>;
+				try {
+					outcome = await checkRun(exec, run, ticks % PANE_CHECK_EVERY === 0, signal);
+				} catch (error) {
+					if (signal.aborted) return undefined;
+					return { text: lostText(run, error), run: "unknown" };
+				}
+				if (!outcome) continue;
+				await cleanup(run);
+				return { text: outcomeText(outcome, run.command), run: outcome.kind === "finished" ? "ran" : outcome.kind === "cancelled" ? "not-run" : "unknown" };
+			}
+		};
+
 		const waitForPane = async (run: HerdrRun, signal: AbortSignal | undefined, waitMs: number): Promise<Waited> => {
 			const limit = deadline(signal, waitMs);
+			let waited: Waited | undefined;
 			try {
-				for (let ticks = 1; ; ticks++) {
-					await sleep(WATCH_MS, undefined, { signal: limit.signal }).catch(() => undefined);
-					if (limit.signal.aborted) break;
-					let outcome: Awaited<ReturnType<typeof checkRun>>;
-					try {
-						outcome = await checkRun(exec, run, ticks % PANE_CHECK_EVERY === 0);
-					} catch (error) {
-						return { text: lostText(run, error), run: "unknown" };
-					}
-					if (!outcome) continue;
-					await cleanup(run);
-					return { text: outcomeText(outcome, run.command), run: outcome.kind === "finished" ? "ran" : outcome.kind === "cancelled" ? "not-run" : "unknown" };
-				}
-				if (!limit.timedOut) {
-					// An aborted turn does not close the session, so the pane reports back as it does in a main session.
-					watchInBackground(run);
-					return { text: `The turn was aborted while \`${run.command}\` waited in Herdr pane ${run.paneId}; when it finishes, the pane closes and its output arrives as a new message.`, run: "aborted" };
-				}
-				// The wrapper writes `ran` as the command starts: without it the user never pressed Enter there.
-				if (!existsSync(join(run.dir, "ran"))) {
-					await exec(["pane", "close", run.paneId]);
-					await cleanup(run);
-					return {
-						text: `robot_hand waited ${waitWords(waitMs)} and the user never started \`${run.command}\` in Herdr pane ${run.paneId}, so it closed that pane; nothing ran. ${REPORT_IT}`,
-						run: "not-run",
-					};
-				}
-				return {
-					text: `robot_hand waited ${waitWords(waitMs)}; \`${run.command}\` is still running in Herdr pane ${run.paneId}, and its result will not reach you. This session closes when your turn ends: put the command, the pane, and that its result is unknown in your final report for your caller.`,
-					run: "running",
-				};
+				waited = await pollPane(run, limit.signal);
 			} finally {
 				limit.dispose();
 			}
+			if (waited) return waited;
+			const aborted = (): Waited => {
+				// An aborted turn does not close the session, so the pane reports back as it does in a main session.
+				watchInBackground(run);
+				return { text: `The turn was aborted while \`${run.command}\` waited in Herdr pane ${run.paneId}; when it finishes, the pane closes and its output arrives as a new message.`, run: "aborted" };
+			};
+			if (!limit.timedOut) return aborted();
+			// Withdraw the command, racing the user's Enter: only a won withdrawal means it never ran.
+			if (await retractRun(run)) {
+				const close = await exec(["pane", "close", run.paneId], { signal }).catch((error: unknown) => ({ code: -1, stdout: (error as Error).message }));
+				await cleanup(run);
+				const closed = close.code === 0 ? "so it withdrew the command and closed that pane" : `so it withdrew the command, but could not close that pane (${close.stdout.trim() || `exit ${close.code}`}); pressing Enter there runs nothing`;
+				return { text: `robot_hand waited ${waitWords(waitMs)} and the user never started \`${run.command}\` in Herdr pane ${run.paneId}, ${closed}; nothing ran. ${REPORT_IT}`, run: "not-run" };
+			}
+			// The command started before the withdrawal: wait for its end, bounded only by the call itself.
+			const ended = await pollPane(run, signal ?? new AbortController().signal);
+			return ended ?? aborted();
 		};
 
 		pi.on("session_shutdown", () => {

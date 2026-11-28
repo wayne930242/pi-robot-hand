@@ -7,11 +7,12 @@
 
 import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
-import { chmod, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { delimiter, join } from "node:path";
 import { shellQuote } from "../lib/shell.ts";
 
-export type Exec = (args: string[]) => Promise<{ stdout: string; code: number }>;
+/** One herdr call. `signal` ends it early; the caller bounds every call in time and throws when herdr does not answer. */
+export type Exec = (args: string[], options?: { signal?: AbortSignal }) => Promise<{ stdout: string; code: number }>;
 
 export interface HerdrRun {
 	token: string;
@@ -40,7 +41,9 @@ export function findShell(path = process.env.PATH ?? ""): "zsh" | "bash" {
 /**
  * The wrapper the pane runs. Ctrl+C while the line is shown cancels; during the command it stops
  * the command as usual and the script records 130. The script writes the status file last, via a
- * rename, so the watcher never reads it half-written.
+ * rename, so the watcher never reads it half-written. Before running the command it claims the run by renaming
+ * `armed` to `started`; robot_hand withdraws a run by renaming `armed` to `retracted` (retractRun). A rename is atomic,
+ * so exactly one side wins and a withdrawn command never starts.
  */
 export function wrapperScript(shell: "zsh" | "bash", dir: string, token: string, type: boolean): string {
 	const q = (name: string) => shellQuote(join(dir, name));
@@ -50,6 +53,7 @@ export function wrapperScript(shell: "zsh" | "bash", dir: string, token: string,
 		`cmd=$(cat ${q("command")})`,
 		`trap '${done("cancelled").replace(/'/g, `'\\''`)}; exit 130' INT`,
 		...(type ? [edit] : []),
+		`mv ${q("armed")} ${q("started")} 2>/dev/null || { printf '%s\\n' 'robot-hand: this command was withdrawn; nothing ran.'; exit 0; }`,
 		`printf '%s\\n' "$cmd" > ${q("ran")}`,
 		`trap : INT`,
 		`printf '%s\\n' ${shellQuote(startMarker(token))}`,
@@ -89,6 +93,7 @@ export async function startRun(exec: Exec, opts: { piPane: string; cwd: string; 
 	const dir = join(opts.tmp, "pi-robot-hand", token);
 	await mkdir(dir, { recursive: true, mode: 0o700 });
 	await writeFile(join(dir, "command"), opts.command, { mode: 0o600 });
+	await writeFile(join(dir, "armed"), "", { mode: 0o600 });
 	const script = join(dir, `run.${opts.shell}`);
 	await writeFile(script, wrapperScript(opts.shell, dir, token, opts.type), { mode: 0o600 });
 	await chmod(dir, 0o700);
@@ -125,11 +130,11 @@ function parsePaneId(stdout: string): string | undefined {
  * One watcher step: undefined while the command is still going, otherwise the outcome. A finished
  * run has its output read and its pane closed; a pane the user closed first reports `closed`.
  */
-export async function checkRun(exec: Exec, run: HerdrRun, checkPane: boolean): Promise<Outcome | undefined> {
+export async function checkRun(exec: Exec, run: HerdrRun, checkPane: boolean, signal?: AbortSignal): Promise<Outcome | undefined> {
 	const status = await readFile(join(run.dir, "status"), "utf8").catch(() => undefined);
 	if (status === undefined) {
 		if (!checkPane) return undefined;
-		const pane = await exec(["pane", "get", run.paneId]);
+		const pane = await exec(["pane", "get", run.paneId], { signal });
 		return pane.code === 0 ? undefined : { kind: "closed" };
 	}
 	const value = status.trim();
@@ -138,9 +143,23 @@ export async function checkRun(exec: Exec, run: HerdrRun, checkPane: boolean): P
 		return { kind: "cancelled" };
 	}
 	const ran = (await readFile(join(run.dir, "ran"), "utf8").catch(() => run.command)).trim();
-	const screen = await exec(["pane", "read", run.paneId, "--source", "recent-unwrapped", "--lines", "2000"]);
+	const screen = await exec(["pane", "read", run.paneId, "--source", "recent-unwrapped", "--lines", "2000"], { signal });
 	await exec(["pane", "close", run.paneId]);
 	return { kind: "finished", ran, exitCode: Number(value), output: screen.code === 0 ? sliceOutput(screen.stdout, run.token) : "[output unavailable]" };
+}
+
+/**
+ * Withdraws a run whose command has not started: true when the withdrawal won, so the wrapper will never run it;
+ * false when the wrapper already claimed the run, so the command started.
+ */
+export async function retractRun(run: HerdrRun): Promise<boolean> {
+	try {
+		await rename(join(run.dir, "armed"), join(run.dir, "retracted"));
+		return true;
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+		throw error;
+	}
 }
 
 export async function cleanup(run: HerdrRun): Promise<void> {

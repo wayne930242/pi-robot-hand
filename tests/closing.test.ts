@@ -2,9 +2,10 @@
 // never lose a handed command: robot_hand and secret_drop hold the tool call until the user runs, declines, or the wait
 // runs out, and the result carries what happened. A long-lived main keeps handing over and returning at once.
 import assert from "node:assert/strict";
-import { mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { createEventBus, type ExtensionAPI, type ExtensionContext, type Theme, type ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { HandSelect, type Picked } from "../src/hand-select.ts";
@@ -48,7 +49,7 @@ interface Setup {
 // call still running, so a test can act as the user while the tool waits.
 function start(params: Record<string, unknown>, pick: RegExp, setup: Partial<Setup> = {}) {
 	const handlers = new Map<string, Handler[]>();
-	const state = { editor: setup.editor ?? "", copied: [] as string[], herdr: [] as string[][], sent: [] as unknown[], blocked: [] as unknown[], selects: 0, inputs: [] as string[] };
+	const state = { editor: setup.editor ?? "", copied: [] as string[], herdr: [] as string[][], herdrOptions: [] as unknown[], sent: [] as unknown[], blocked: [] as unknown[], selects: 0, inputs: [] as string[] };
 	let tool: ToolDefinition | undefined;
 	const pi = {
 		registerTool: (definition: ToolDefinition) => {
@@ -56,8 +57,9 @@ function start(params: Record<string, unknown>, pick: RegExp, setup: Partial<Set
 		},
 		events: { emit: (channel: string, data: unknown) => channel === "herdr:blocked" && state.blocked.push(data), on: () => () => {} },
 		on: (name: string, handler: Handler) => handlers.set(name, [...(handlers.get(name) ?? []), handler]),
-		exec: async (_bin: string, args: string[]) => {
+		exec: async (_bin: string, args: string[], options?: unknown) => {
 			state.herdr.push(args);
+			state.herdrOptions.push(options);
 			return { stderr: "", killed: false, ...(setup.herdr?.(args) ?? { stdout: "", code: 0 }) };
 		},
 		sendMessage: (message: unknown) => state.sent.push(message),
@@ -306,6 +308,123 @@ test("secret_drop in an auto-exit child stops waiting for the apply command when
 		assert.equal((result.details as { status?: string }).status, "timeout");
 		assert.equal(editor, "draft", "the apply command leaves the prompt");
 		assert.deepEqual(readdirSync(join(agentDir, "secret-drop", "staging")), [], "the staged value is gone");
+	} finally {
+		for (const [key, value] of [["PI_CODING_AGENT_DIR", saved.dir], ["PI_SUBAGENT_AUTO_EXIT", saved.auto]] as const) {
+			if (value === undefined) delete process.env[key];
+			else process.env[key] = value;
+		}
+	}
+});
+
+test("at the timeout an edited command still in the prompt is taken back; an unrelated draft stays and the outcome is unknown", async () => {
+	const edited = start({ command: "sudo reboot", reason: "重開機" }, /prompt/, { editor: "my draft", agentDir: agentDirWith(0.002) });
+	await tick();
+	edited.state.editor = "! sudo reboot now";
+	const taken = await edited.call;
+	assert.equal(edited.state.editor, "my draft", "the edited command cannot be sent after the call returned");
+	assert.match(textOf(taken), /took the command back out of the prompt, so nothing ran/);
+	assert.equal((taken.details as { run?: string }).run, "timeout");
+
+	const replaced = start({ command: "sudo reboot", reason: "重開機" }, /prompt/, { editor: "my draft", agentDir: agentDirWith(0.002) });
+	await tick();
+	replaced.state.editor = "an unrelated note";
+	const left = await replaced.call;
+	assert.equal(replaced.state.editor, "an unrelated note", "a draft that is not the command stays");
+	assert.match(textOf(left), /no longer in the prompt.*unknown/s);
+	assert.doesNotMatch(textOf(left), /nothing ran/);
+	assert.equal((left.details as { run?: string }).run, "unknown");
+});
+
+// What the Herdr wrapper does as the user presses Enter: it starts unless robot_hand withdrew the command first.
+function wrapperStarts(dir: string, command: string): boolean {
+	if (existsSync(join(dir, "retracted"))) return false;
+	if (existsSync(join(dir, "armed"))) renameSync(join(dir, "armed"), join(dir, "started"));
+	writeFileSync(join(dir, "ran"), `${command}\n`);
+	return true;
+}
+const runDir = (args: string[]) => dirname((args[3] ?? "").replace(/^\S+ /, ""));
+
+test("a Herdr command that started before the timeout is waited for to its end", async () => {
+	const tmp = dir("robot-hand-test-");
+	let token = "";
+	const herdr = (args: string[]) => {
+		if (args[1] === "split") return { stdout: JSON.stringify({ result: { pane: { pane_id: "w1:p9" } } }), code: 0 };
+		if (args[1] === "run") {
+			const at = runDir(args);
+			token = at.split("/").at(-1) ?? "";
+			wrapperStarts(at, "sudo apt upgrade");
+			setTimeout(() => writeFileSync(join(at, "status"), "0\n"), 400);
+		}
+		if (args[1] === "read") return { stdout: `${startMarker(token)}\nupgraded\n`, code: 0 };
+		return { stdout: "", code: 0 };
+	};
+	const { call, state } = start({ command: "sudo apt upgrade", reason: "x", default: "herdr-run" }, /Run it in a new Herdr pane/, {
+		env: { ...AUTO_EXIT, HERDR_PANE_ID: "w1:p2", PATH: "" },
+		tmp,
+		herdr,
+		agentDir: agentDirWith(0.002),
+	});
+	const result = await call;
+	assert.match(textOf(result), /Exit code 0[\s\S]*\$ sudo apt upgrade\nupgraded/);
+	assert.equal((result.details as { run?: string }).run, "ran");
+	assert.ok(state.herdrOptions.every((options) => typeof (options as { timeout?: unknown } | undefined)?.timeout === "number"), "every herdr call has a time limit");
+});
+
+test("an Enter that races the timeout's close never runs a command reported as not run, and a failed close is reported", async () => {
+	const tmp = dir("robot-hand-test-");
+	let started = false;
+	let at = "";
+	const herdr = (args: string[]) => {
+		if (args[1] === "split") return { stdout: JSON.stringify({ result: { pane: { pane_id: "w1:p9" } } }), code: 0 };
+		if (args[1] === "run") at = runDir(args);
+		// The user presses Enter just before the close takes effect, and the close fails.
+		if (args[1] === "close") {
+			started = wrapperStarts(at, "sudo apt upgrade");
+			if (started) writeFileSync(join(at, "status"), "0\n");
+			return { stdout: "", code: 1 };
+		}
+		return { stdout: "", code: 0 };
+	};
+	const { call } = start({ command: "sudo apt upgrade", reason: "x", default: "herdr-type" }, /Herdr pane \(I press Enter\)/, {
+		env: { ...AUTO_EXIT, HERDR_PANE_ID: "w1:p2", PATH: "" },
+		tmp,
+		herdr,
+		agentDir: agentDirWith(0.002),
+	});
+	const text = textOf(await call);
+	assert.equal(started, false, "the withdrawn command cannot start");
+	assert.match(text, /nothing ran/);
+	assert.match(text, /could not close/);
+});
+
+test("secret_drop waits for an apply that started before the timeout instead of reporting it not applied", async () => {
+	const agentDir = agentDirWith(0.02);
+	const saved = { dir: process.env.PI_CODING_AGENT_DIR, auto: process.env.PI_SUBAGENT_AUTO_EXIT };
+	process.env.PI_CODING_AGENT_DIR = agentDir;
+	process.env.PI_SUBAGENT_AUTO_EXIT = "1";
+	try {
+		let tool: ToolDefinition | undefined;
+		secretDrop({ registerTool: (definition: ToolDefinition) => (tool = definition), registerCommand: () => {}, on: () => {}, events: createEventBus() } as unknown as ExtensionAPI);
+		let editor = "";
+		const ctx = {
+			hasUI: true,
+			mode: "tui",
+			cwd: agentDir,
+			ui: {
+				custom: async () => ({ kind: "secret", value: "s3cret-value-2" }),
+				getEditorText: () => editor,
+				// The user runs the prefilled command at once; it consumes the secret, then outlasts the wait.
+				setEditorText: (text: string) => {
+					editor = text;
+					if (text.startsWith("! ")) spawn("/bin/sh", ["-c", text.slice(2)], { cwd: agentDir, stdio: "ignore" });
+				},
+				notify: () => {},
+			},
+		} as unknown as ExtensionContext;
+		const params = { label: "Token", instructions: ["Type it"], format: "command", command: "cat {secret} > got; sleep 2" };
+		const result = await tool!.execute("call-1", params as never, undefined, undefined, ctx);
+		assert.equal((result.details as { status?: string }).status, "applied", textOf(result));
+		assert.equal(readFileSync(join(agentDir, "got"), "utf8"), "s3cret-value-2");
 	} finally {
 		for (const [key, value] of [["PI_CODING_AGENT_DIR", saved.dir], ["PI_SUBAGENT_AUTO_EXIT", saved.auto]] as const) {
 			if (value === undefined) delete process.env[key];

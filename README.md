@@ -87,7 +87,7 @@ A subagent launched with auto-exit (`PI_SUBAGENT_AUTO_EXIT=1`, set by pi-herdr-a
 - **Herdr pane**: the result carries the pane's output and exit code, as the message would in a main session.
 - **A pi command** such as `/reload` runs only after the turn, so the tool refuses it there and tells the agent to put it in its final report.
 
-The wait is 30 minutes; set `"subagentWaitMinutes"` in `~/.pi/agent/robot-hand.json` to change it. When it runs out, a command still in the prompt is taken back out (your draft returns), a Herdr pane whose command never started is closed, and the agent is told nothing ran and to put the command in its final report for its caller. A Herdr command already running is left to finish, and the agent reports that its result is unknown. A long-lived session keeps returning as soon as the command is placed.
+The wait is 30 minutes; set `"subagentWaitMinutes"` in `~/.pi/agent/robot-hand.json` to change it. When it runs out, a command still in the prompt, edited or not, is taken back out (your draft returns), a Herdr pane whose command never started is withdrawn and closed, and the agent is told nothing ran and to put the command in its final report for its caller. "Nothing ran" is said only when that take-back won: a command you already started, in the prompt or the pane, is waited for to its end, and when the prompt no longer holds the command and no run of it was seen, the agent reports the outcome as unknown. A long-lived session keeps returning as soon as the command is placed.
 
 ## `!` follow-up
 
@@ -106,7 +106,7 @@ With pi-robot-hand, the agent answers as soon as the command finishes.
    ```
 
 The agent sees only that report. Afterwards it cannot read the destination, and the value is redacted from tool output.
-In a subagent that closes when its turn ends, the wait for the `!` command ends after `subagentWaitMinutes` (30 by default): the staged value is discarded, the command leaves the prompt, and the agent reports that the secret still has to be entered.
+In a subagent that closes when its turn ends, the wait for the `!` command ends after `subagentWaitMinutes` (30 by default): the staged value is withdrawn, the command leaves the prompt, and the agent reports that the secret still has to be entered. An apply you started before then is waited for; if it ends without reporting, the agent hears that the outcome is unknown.
 It can set a `.env` key, replace a regex match, write a whole file, or feed the secret to a command such as `gh secret set`.
 `/secret-drop` lists protected files.
 See [docs/secret-drop.md](https://github.com/wayne930242/pi-robot-hand/blob/main/docs/secret-drop.md) for parameters, protection details, and limits.

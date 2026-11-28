@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { buildApplyCommand, waitForResult } from "../src/secret-drop/stage.ts";
+import { buildApplyCommand, retractStaged, waitForResult } from "../src/secret-drop/stage.ts";
 
 const script = fileURLToPath(new URL("../dist/apply.js", import.meta.url));
 const SECRET = "p@ss w'rd$X`y\\z-0123456789";
@@ -120,4 +120,32 @@ test("waitForResult resolves null on abort", async () => {
 	const controller = new AbortController();
 	setTimeout(() => controller.abort(), 50);
 	assert.equal(await waitForResult(staged, controller.signal, 10), null);
+});
+
+test("a withdrawn value cannot be applied, and a claimed one cannot be withdrawn", async () => {
+	const { dir, staged } = setup();
+	assert.equal(await retractStaged(staged), true);
+	assert.deepEqual(readdirSync(dir), [], "nothing of the value is left");
+	const line = buildApplyCommand(script, staged, { format: "placement", destination: join(dir, "k"), placement: { mode: "file" } }, dir);
+	const run = runPrefilled(line, dir);
+	assert.equal(run.status, 1);
+	assert.match(run.stderr, /staged secret not found/);
+	assert.equal(existsSync(join(dir, "k")), false);
+
+	const claimed = setup();
+	renameSync(claimed.staged, `${claimed.staged}.claimed.${process.pid}`);
+	assert.equal(await retractStaged(claimed.staged), false);
+});
+
+test("waitForResult waits while the claiming run lives, and calls a run that died unreported unknown", async () => {
+	const live = setup();
+	renameSync(live.staged, `${live.staged}.claimed.${process.pid}`);
+	const controller = new AbortController();
+	setTimeout(() => controller.abort(), 60);
+	assert.equal(await waitForResult(live.staged, controller.signal, 10), null, "a live claim is waited for");
+
+	const dead = setup();
+	const gone = spawnSync("sh", ["-c", "echo $$"], { encoding: "utf8" }).stdout.trim();
+	renameSync(dead.staged, `${dead.staged}.claimed.${gone}`);
+	assert.deepEqual(await waitForResult(dead.staged, undefined, 10), { ok: false, unknown: true, message: "the apply command started but ended without reporting" });
 });

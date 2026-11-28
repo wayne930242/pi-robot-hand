@@ -14,6 +14,8 @@ export type PromptRun =
 	| { kind: "ran"; ran: string; excluded: boolean; exitCode: number | null; output: string }
 	| { kind: "failed"; ran: string; message: string }
 	| { kind: "timeout" }
+	/** The wait ran out and the prompt no longer held the command, though no run of it was seen. */
+	| { kind: "gone" }
 	| { kind: "message" }
 	| { kind: "aborted" };
 
@@ -48,6 +50,9 @@ export function promptRunText(run: PromptRun, offered: string, waitMs: number): 
 	const shown = `! ${offered}`;
 	if (run.kind === "timeout") {
 		return `robot_hand waited ${waitWords(waitMs)} and saw no run of \`${shown}\` from the prompt. It took the command back out of the prompt, so nothing ran. ${REPORT_IT}`;
+	}
+	if (run.kind === "gone") {
+		return `robot_hand waited ${waitWords(waitMs)} for \`${shown}\`; the command is no longer in the prompt and robot_hand saw no run of it, so whether it ran is unknown. ${REPORT_IT}`;
 	}
 	if (run.kind === "message") return `The user sent a message instead of running \`${shown}\`; nothing ran. Read their message and respond to it.`;
 	if (run.kind === "aborted") {

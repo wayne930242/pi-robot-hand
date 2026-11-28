@@ -27,6 +27,7 @@ import {
 	discardStaged,
 	displayPath,
 	newStagedPath,
+	retractStaged,
 	stageSecret,
 	waitForResult,
 } from "./stage.ts";
@@ -37,7 +38,8 @@ interface DropDetails {
 	target: string;
 	command: string;
 	/** `timeout`: in a session that closes with its turn, the apply command was not run in time. */
-	status: "entering" | "staged" | "cancelled" | "reply" | "applied" | "timeout";
+	/** `unknown`: the apply run started but did not report, or the turn was aborted while it ran. */
+	status: "entering" | "staged" | "cancelled" | "reply" | "applied" | "timeout" | "unknown";
 	message?: string;
 }
 
@@ -295,22 +297,46 @@ export default function secretDrop(pi: ExtensionAPI) {
 				// A session that closes with its turn stops waiting in time, so the agent can still report the secret is missing.
 				const waitMs = closesWithTurn(process.env) ? loadWaitMs(settingsPath(getAgentDir())) : undefined;
 				const limit = waitMs === undefined ? undefined : deadline(signal, waitMs);
-				const result = await waitForResult(staged, limit?.signal ?? signal).finally(() => limit?.dispose());
-				if (result === null && limit?.timedOut && waitMs !== undefined) {
+				let result = await waitForResult(staged, limit?.signal ?? signal).finally(() => limit?.dispose());
+				if (result === null) {
+					// Withdraw the value, racing the apply run's claim: only a won withdrawal means it was not applied.
+					if (await retractStaged(staged)) {
+						if (limit?.timedOut && waitMs !== undefined) {
+							const back = ctx.ui.getEditorText() === command;
+							if (back && draft !== undefined) ctx.ui.setEditorText(draft);
+							return {
+								content: [
+									{
+										type: "text",
+										text: `The user did not run the prefilled apply command within ${waitWords(waitMs)}, so the secret was not applied: the staged value was withdrawn and discarded${back ? " and the command taken back out of the prompt" : ", so the apply command no longer works"}. This session closes when your turn ends: say in your final report for your caller that "${params.label}" still has to be entered (${target}).`,
+									},
+								],
+								details: { ...details, status: "timeout" },
+							};
+						}
+						return {
+							content: [{ type: "text", text: "Aborted before the user applied the secret; the staged value was discarded." }],
+							details: { ...details, status: "cancelled" },
+						};
+					}
+					// The apply run claimed the value before the withdrawal: it started, so wait for its report.
+					result = signal?.aborted ? null : await waitForResult(staged, signal);
+				}
+				if (result === null || result.unknown) {
+					// It may have applied: keep the value redacted and its destination protected.
+					unapplied = undefined;
+					if (plan.format === "placement") {
+						await registry.upsert({ path: plan.destination, placement: plan.placement, label: params.label, updatedAt: new Date().toISOString() });
+					}
+					const why = result === null ? "the turn was aborted while it ran" : result.message;
 					return {
 						content: [
 							{
 								type: "text",
-								text: `The user did not run the prefilled apply command within ${waitWords(waitMs)}, so the secret was not applied: the staged value was discarded and the command taken back out of the prompt. This session closes when your turn ends: say in your final report for your caller that "${params.label}" still has to be entered (${target}).`,
+								text: `The user started the apply command, but ${why}, so whether "${params.label}" was applied to ${target} is unknown. Do not read the destination; ask the user, or say so in your report.`,
 							},
 						],
-						details: { ...details, status: "timeout" },
-					};
-				}
-				if (result === null) {
-					return {
-						content: [{ type: "text", text: "Aborted before the user applied the secret; the staged value was discarded." }],
-						details: { ...details, status: "cancelled" },
+						details: { ...details, status: "unknown" },
 					};
 				}
 				if (!result.ok) {
@@ -364,6 +390,7 @@ export default function secretDrop(pi: ExtensionAPI) {
 			if (details.status === "entering") return new Text(theme.fg("dim", `Waiting for secret input → ${details.target}`), 0, 0);
 			if (details.status === "staged") return new Text(theme.fg("dim", `Staged — press Enter on: ${details.command}`), 0, 0);
 			if (details.status === "cancelled") return new Text(theme.fg("warning", "Cancelled — nothing applied"), 0, 0);
+			if (details.status === "unknown") return new Text(theme.fg("warning", "Started — whether it applied is unknown"), 0, 0);
 			if (details.status === "timeout") return new Text(theme.fg("warning", "Not applied in time — the staged value was discarded"), 0, 0);
 			if (details.status === "reply") return new Text(theme.fg("warning", `Replied instead — nothing applied: ${details.message ?? ""}`), 0, 0);
 			return new Text(`${theme.fg("success", "✓ ")}${theme.fg("text", details.message ?? details.target)}`, 0, 0);

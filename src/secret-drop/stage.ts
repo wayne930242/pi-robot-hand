@@ -3,9 +3,9 @@
  */
 
 import { randomBytes } from "node:crypto";
-import { mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join, relative, sep } from "node:path";
+import { basename, dirname, join, relative, sep } from "node:path";
 import type { Placement } from "../../lib/placement.ts";
 import { shellQuote } from "../../lib/shell.ts";
 
@@ -16,6 +16,8 @@ export type ApplyPlan =
 export interface ApplyResult {
 	ok: boolean;
 	message: string;
+	/** The apply run claimed the value but ended without reporting: whether it applied is unknown. */
+	unknown?: true;
 }
 
 /** Shortest unambiguous shell form of an absolute path: ./rel inside cwd, ~/rel under home. */
@@ -56,6 +58,29 @@ export async function stageSecret(path: string, value: string, dir: string): Pro
 	await writeFile(path, value, { mode: 0o600, flag: "wx" });
 }
 
+/**
+ * Withdraws a staged value no apply run has claimed: true when the withdrawal won, so no run can apply it; false when a
+ * run already claimed it (lib/apply.ts renames it first), so it may be applied.
+ */
+export async function retractStaged(path: string): Promise<boolean> {
+	try {
+		await rename(path, `${path}.retracted`);
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+		throw error;
+	}
+	await rm(`${path}.retracted`, { force: true });
+	return true;
+}
+
+/** The pid of the apply run that claimed `staged`, when its claim is still there. */
+async function claimant(staged: string): Promise<number | undefined> {
+	const prefix = `${basename(staged)}.claimed.`;
+	const names = await readdir(dirname(staged)).catch(() => [] as string[]);
+	const name = names.find((candidate) => candidate.startsWith(prefix));
+	return name === undefined ? undefined : Number.parseInt(name.slice(prefix.length), 10);
+}
+
 export async function discardStaged(path: string): Promise<void> {
 	await rm(path, { force: true });
 	await rm(`${path}.result`, { force: true });
@@ -94,19 +119,32 @@ async function exists(path: string): Promise<boolean> {
 }
 
 /**
- * Wait until the apply script reports on `staged`. Resolves null when `signal` aborts.
+ * Wait until the apply script reports on `staged`. Resolves null when `signal` aborts. A value that disappears
+ * unclaimed was removed from outside; one whose claiming run ended without a report is `unknown`.
  */
 export async function waitForResult(staged: string, signal: AbortSignal | undefined, pollMs = 250): Promise<ApplyResult | null> {
 	const resultFile = `${staged}.result`;
-	while (!signal?.aborted) {
+	const read = async (): Promise<ApplyResult | undefined> => {
 		try {
 			const parsed = JSON.parse(await readFile(resultFile, "utf8")) as ApplyResult;
 			return { ok: parsed.ok === true, message: String(parsed.message) };
 		} catch (error) {
 			if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+			return undefined;
 		}
-		if (!(await exists(staged)) && !(await exists(resultFile))) {
-			return { ok: false, message: "the staged secret disappeared before it was applied" };
+	};
+	while (!signal?.aborted) {
+		const result = await read();
+		if (result) return result;
+		if (!(await exists(staged))) {
+			const pid = await claimant(staged);
+			if (pid === undefined || Number.isNaN(pid) || !isAlive(pid)) {
+				// The run writes its report before it drops its claim, so a report may have landed since the first read.
+				const late = await read();
+				if (late) return late;
+				if (pid === undefined) return { ok: false, message: "the staged secret disappeared before it was applied" };
+				return { ok: false, unknown: true, message: "the apply command started but ended without reporting" };
+			}
 		}
 		await new Promise<void>((resolve) => {
 			const timer = setTimeout(resolve, pollMs);

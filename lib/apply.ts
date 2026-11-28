@@ -5,7 +5,7 @@
  */
 
 import { spawn } from "node:child_process";
-import { open, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { open, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { parseArgs } from "node:util";
 import { checkValue, describePlacement, ENV_QUOTES, type EnvQuote, type Placement, validatePlacement } from "./placement.ts";
 import { shellQuote } from "./shell.ts";
@@ -126,13 +126,18 @@ async function main() {
 	const [format, ...args] = positionals;
 	const resultFile = `${staged}.result`;
 	let value = "";
+	// The run claims the staged value by renaming it, racing secret_drop's withdrawal (retractStaged): a rename is
+	// atomic, so the value is either applied by this run or withdrawn, never both. The pid in the name tells
+	// secret_drop whether a run that claimed it still runs.
+	const claimed = `${staged}.claimed.${process.pid}`;
 	try {
 		try {
-			value = await readFile(staged, "utf8");
+			await rename(staged, claimed);
+			value = await readFile(claimed, "utf8");
 		} catch {
 			throw new Error("staged secret not found; it was already applied or discarded. Call secret_drop again.");
 		}
-		const message = await apply(format, args, values, staged, value);
+		const message = await apply(format, args, values, claimed, value);
 		await writeFile(resultFile, JSON.stringify({ ok: true, message }), { mode: 0o600 });
 		console.log(`✓ secret-drop: ${message}`);
 	} catch (error) {
@@ -141,7 +146,7 @@ async function main() {
 		console.error(`✗ secret-drop: ${message}`);
 		process.exitCode = 1;
 	} finally {
-		await wipe(staged);
+		await wipe(claimed);
 	}
 }
 

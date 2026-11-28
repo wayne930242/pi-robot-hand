@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -11,6 +11,7 @@ import {
 	findShell,
 	MAX_OUTPUT_LINES,
 	outcomeText,
+	retractRun,
 	sliceOutput,
 	startMarker,
 	startRun,
@@ -23,13 +24,30 @@ for (const shell of shells) {
 	test(`the ${shell} wrapper runs the command, prints its markers, and records the exit code last`, () => {
 		const dir = mkdtempSync(join(tmpdir(), "robot-hand-test-"));
 		writeFileSync(join(dir, "command"), "echo 'it''s here'; echo oops >&2; exit 7");
+		writeFileSync(join(dir, "armed"), "");
 		writeFileSync(join(dir, "run"), wrapperScript(shell, dir, "t1", false));
 		const out = execFileSync(shell, [join(dir, "run")], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
 		assert.equal(readFileSync(join(dir, "status"), "utf8").trim(), "7");
+		assert.ok(existsSync(join(dir, "started")) && !existsSync(join(dir, "armed")), "the run claimed itself");
 		assert.equal(readFileSync(join(dir, "ran"), "utf8").trim(), "echo 'it''s here'; echo oops >&2; exit 7");
 		assert.equal(out, `${startMarker("t1")}\nits here\n${endMarker("t1")}\n`);
 	});
 }
+
+test("a withdrawn run never starts: the withdrawal and the wrapper's claim race on one rename", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "robot-hand-test-"));
+	writeFileSync(join(dir, "command"), "echo ran > touched");
+	writeFileSync(join(dir, "armed"), "");
+	const run = { token: "t2", dir, paneId: "w1:p9", command: "echo ran" };
+	assert.equal(await retractRun(run), true);
+	assert.equal(await retractRun(run), false, "only one side wins");
+	writeFileSync(join(dir, "run"), wrapperScript("bash", dir, "t2", false));
+	const out = execFileSync("bash", [join(dir, "run")], { cwd: dir, encoding: "utf8" });
+	assert.match(out, /withdrawn; nothing ran/);
+	assert.equal(existsSync(join(dir, "touched")), false);
+	assert.equal(existsSync(join(dir, "status")), false);
+	rmSync(dir, { recursive: true, force: true });
+});
 
 test("the typed form edits the line before running it", () => {
 	assert.match(wrapperScript("zsh", "/tmp/x", "t", true), /vared -p '\$ ' cmd/);
