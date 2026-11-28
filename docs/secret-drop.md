@@ -37,3 +37,4 @@ Writes are atomic (temp file + rename) and verified by re-reading the destinatio
 - A multi-line quoted `KEY="…` value is replaced on its first line only.
 - Values shorter than 4 characters are not redacted. Values applied with `format: "command"` are redacted for the rest of the session only.
 - The apply command is shown before it runs; review it, since a `command` can send the staged value anywhere.
+- In a subagent that closes when its turn ends (`PI_SUBAGENT_AUTO_EXIT=1` or `PI_SUBAGENT_PERSISTENT=1`), the wait for the apply command ends after `subagentWaitMinutes` in `~/.pi/agent/robot-hand.json` (30 by default): the staged value is discarded, the prefilled command is taken back, and the tool tells the agent to report that the secret still has to be entered. The masked dialog itself has no time limit. In other sessions the wait lasts until you apply or the call is aborted.

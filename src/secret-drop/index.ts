@@ -13,6 +13,8 @@ import { fileURLToPath } from "node:url";
 import { Type } from "typebox";
 import { checkOverwrite, checkValue, describePlacement, extractSecret, type Placement, validateSyntax } from "../../lib/placement.ts";
 import { parseFileMode, readExisting } from "../../lib/write.ts";
+import { settingsPath } from "../check.ts";
+import { closesWithTurn, deadline, loadWaitMs, waitWords } from "../wait.ts";
 import { canonicalPath, checkToolCall } from "./guard.ts";
 import { findLegacySecretDrop, legacyNotice } from "./legacy.ts";
 import { Redactor, serveRedaction } from "./redact.ts";
@@ -34,7 +36,8 @@ const APPLY_SCRIPT = fileURLToPath(new URL("../../dist/apply.js", import.meta.ur
 interface DropDetails {
 	target: string;
 	command: string;
-	status: "entering" | "staged" | "cancelled" | "reply" | "applied";
+	/** `timeout`: in a session that closes with its turn, the apply command was not run in time. */
+	status: "entering" | "staged" | "cancelled" | "reply" | "applied" | "timeout";
 	message?: string;
 }
 
@@ -289,7 +292,21 @@ export default function secretDrop(pi: ExtensionAPI) {
 					details: { ...details, status: "staged" },
 				});
 
-				const result = await waitForResult(staged, signal);
+				// A session that closes with its turn stops waiting in time, so the agent can still report the secret is missing.
+				const waitMs = closesWithTurn(process.env) ? loadWaitMs(settingsPath(getAgentDir())) : undefined;
+				const limit = waitMs === undefined ? undefined : deadline(signal, waitMs);
+				const result = await waitForResult(staged, limit?.signal ?? signal).finally(() => limit?.dispose());
+				if (result === null && limit?.timedOut && waitMs !== undefined) {
+					return {
+						content: [
+							{
+								type: "text",
+								text: `The user did not run the prefilled apply command within ${waitWords(waitMs)}, so the secret was not applied: the staged value was discarded and the command taken back out of the prompt. This session closes when your turn ends: say in your final report for your caller that "${params.label}" still has to be entered (${target}).`,
+							},
+						],
+						details: { ...details, status: "timeout" },
+					};
+				}
 				if (result === null) {
 					return {
 						content: [{ type: "text", text: "Aborted before the user applied the secret; the staged value was discarded." }],
@@ -347,6 +364,7 @@ export default function secretDrop(pi: ExtensionAPI) {
 			if (details.status === "entering") return new Text(theme.fg("dim", `Waiting for secret input → ${details.target}`), 0, 0);
 			if (details.status === "staged") return new Text(theme.fg("dim", `Staged — press Enter on: ${details.command}`), 0, 0);
 			if (details.status === "cancelled") return new Text(theme.fg("warning", "Cancelled — nothing applied"), 0, 0);
+			if (details.status === "timeout") return new Text(theme.fg("warning", "Not applied in time — the staged value was discarded"), 0, 0);
 			if (details.status === "reply") return new Text(theme.fg("warning", `Replied instead — nothing applied: ${details.message ?? ""}`), 0, 0);
 			return new Text(`${theme.fg("success", "✓ ")}${theme.fg("text", details.message ?? details.target)}`, 0, 0);
 		},

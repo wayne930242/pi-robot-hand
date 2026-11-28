@@ -2,13 +2,24 @@
  * pi-robot-hand: the agent hands the user a command. After the user agrees, it lands in the pi
  * prompt (shell commands as `! command`), the clipboard, or a new Herdr pane. The user decides
  * whether to run it; the agent never does. A Herdr pane closes when its command finishes and the
- * output comes back as a message that starts the agent's next turn.
+ * output comes back as a message that starts the agent's next turn. In a session that closes as its turn ends (an
+ * auto-exit subagent), the tool call instead holds until the user runs, declines, or the wait runs out, and its result
+ * carries what happened (see wait.ts).
  */
 
+import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 import { StringEnum } from "@earendil-works/pi-ai";
-import { copyToClipboard, type ExtensionAPI, type ExtensionContext, getAgentDir } from "@earendil-works/pi-coding-agent";
+import {
+	copyToClipboard,
+	createLocalBashOperations,
+	type ExtensionAPI,
+	type ExtensionContext,
+	getAgentDir,
+	SettingsManager,
+} from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import {
@@ -41,10 +52,26 @@ import { printable } from "./printable.ts";
 import { redactThrough } from "./secret-drop/redact.ts";
 import { dialogOptions } from "./secret-drop/secret-input.ts";
 import { checkRun, cleanup, type Exec, findShell, type HerdrRun, outcomeText, startRun } from "./herdr.ts";
+import { capturing, type PromptRun, promptRunText } from "./prompt-run.ts";
+import { closesWithTurn, deadline, loadWaitMs, REPORT_IT, waitWords } from "./wait.ts";
+
+/**
+ * In a session that closes with its turn, how the wait after the hand-over ended: `ran` (the result carries the output),
+ * `failed`, `noted` (the clipboard user's word), `not-run`, `timeout`, `message` (the user wrote instead), `running`
+ * (still going when the wait ran out), `unknown`, or `aborted` (the turn was aborted; a main-session follow-up applies).
+ */
+type RunState = "waiting" | PromptRun["kind"] | "noted" | "not-run" | "running" | "unknown";
+
+interface Waited {
+	text: string;
+	run: RunState;
+}
 
 interface HandDetails {
 	command: string;
 	status: "waiting" | Choice;
+	/** Present in a session that closes with its turn, once the command was placed. */
+	run?: RunState;
 	/** Present when another extension answered the selector. */
 	answeredFrom?: "browser";
 	/** Present when another extension cancelled the dialog (`robot-hand:answer` with `cancel: true`); Escape in the terminal leaves it out. */
@@ -81,6 +108,20 @@ const Params = Type.Object({
 	),
 });
 
+// How a closing session's wait shows in the transcript.
+const RUN_SHOWN: Record<RunState, { text: string; ok?: true; dim?: true }> = {
+	waiting: { text: "Waiting for you to run it — this session holds its turn until then", dim: true },
+	ran: { text: "Ran — its output went back to the agent", ok: true },
+	noted: { text: "Copied — your note went back to the agent", ok: true },
+	failed: { text: "The run failed to start" },
+	"not-run": { text: "Not run — taken back" },
+	timeout: { text: "Not run in time — taken back out of your prompt" },
+	message: { text: "You wrote instead — nothing ran" },
+	running: { text: "Still running when the wait ran out — its result will not reach the agent" },
+	unknown: { text: "Whether it ran is unknown" },
+	aborted: { text: "Turn aborted while the command waited" },
+};
+
 /** What the check reads, gathered once per hand-over on the first `e`. */
 async function checkInput(offer: Offer, reason: string, ctx: ExtensionContext, agentDir: string, events: ExtensionAPI["events"]): Promise<CheckInput> {
 	const dialogTools = loadDialogTools(settingsPath(agentDir));
@@ -101,6 +142,10 @@ async function checkInput(offer: Offer, reason: string, ctx: ExtensionContext, a
 function unreadSummary(unread: readonly Unread[]): string {
 	const items = unread.map((item) => `${item.kind} ${JSON.stringify(item.target)} (${JSON.stringify(item.detail).slice(1, -1)})`).join("; ");
 	return `The selector told the user the checks could not read all of what the command runs: ${items}.`;
+}
+
+function lostText(run: HerdrRun, error: unknown): string {
+	return `robot_hand lost track of the Herdr pane ${run.paneId} running \`${run.command}\`: ${(error as Error).message}. Its result is unknown; ask the user.`;
 }
 
 export function createRobotHand(
@@ -134,9 +179,7 @@ export function createRobotHand(
 					})
 					.catch((error: unknown) => {
 						runs.delete(entry.run.token);
-						report(
-							`robot_hand lost track of the Herdr pane ${entry.run.paneId} running \`${entry.run.command}\`: ${(error as Error).message}. Its result is unknown; ask the user.`,
-						);
+						report(lostText(entry.run, error));
 					})
 					.finally(() => {
 						entry.busy = false;
@@ -169,7 +212,117 @@ export function createRobotHand(
 			holdForPrompt = false;
 		});
 
+		const watchInBackground = (run: HerdrRun): void => {
+			runs.set(run.token, { run, ticks: 0, busy: false });
+			timer ??= setInterval(watch, WATCH_MS);
+		};
+
+		// In a session that closes with its turn, the prompt hand-over waiting for its `!` run. Any `!` or `!!` the user
+		// runs meanwhile is that run, edited or not: the prompt holds the command, and the call holds the agent.
+		let promptWait: ((run: PromptRun) => void) | undefined;
+		pi.on("user_bash", (event, ctx) => {
+			const settle = promptWait;
+			if (!settle) return undefined;
+			promptWait = undefined;
+			// pi's own local backend with the user's shell, as pi runs a `!` command no extension takes.
+			const shellPath = SettingsManager.create(event.cwd, agentDir, { projectTrusted: ctx.isProjectTrusted() }).getShellPath();
+			return { operations: capturing(createLocalBashOperations({ shellPath }), event.command, event.excludeFromContext, settle) };
+		});
+		// A message typed while the command waits answers the hand-over: the user wants something else.
+		pi.on("input", (event) => {
+			const settle = promptWait;
+			if (!settle || event.source === "extension") return undefined;
+			promptWait = undefined;
+			settle({ kind: "message" });
+			return undefined;
+		});
+
+		const waitForPrompt = async (offer: Offer, text: string, draft: string, signal: AbortSignal | undefined, waitMs: number, ctx: ExtensionContext): Promise<Waited> => {
+			const limit = deadline(signal, waitMs);
+			try {
+				ctx.ui.notify(`Review the command in your prompt and press Enter to run it. This session waits ${waitWords(waitMs)} for it.`, "info");
+				const run = await new Promise<PromptRun>((resolve) => {
+					promptWait = resolve;
+					// A run already under way is waited for to its end; only a command still in the prompt times out.
+					const end = (): void => {
+						if (promptWait !== resolve) return;
+						promptWait = undefined;
+						resolve({ kind: limit.timedOut ? "timeout" : "aborted" });
+					};
+					if (limit.signal.aborted) end();
+					else limit.signal.addEventListener("abort", end, { once: true });
+				});
+				if (run.kind === "timeout" && ctx.ui.getEditorText() === text) ctx.ui.setEditorText(draft);
+				return { text: promptRunText(run, offer.command, waitMs), run: run.kind };
+			} finally {
+				limit.dispose();
+			}
+		};
+
+		const waitForWord = async (signal: AbortSignal | undefined, waitMs: number, ctx: ExtensionContext): Promise<Waited> => {
+			const limit = deadline(signal, waitMs);
+			try {
+				const note = await ctx.ui.input("Robot Hand: did you run the copied command? Enter sends a note or its output; Esc if you did not run it", "a note, or the output", {
+					signal: limit.signal,
+				});
+				if (note !== undefined) {
+					const said = note.trim();
+					return said
+						? { text: `The user copied the command to the clipboard and ran it outside pi; their note: ${JSON.stringify(said)}. Its output reaches you only through that note.`, run: "noted" }
+						: { text: "The user copied the command to the clipboard and says they ran it, without a note; its output did not reach you.", run: "noted" };
+				}
+				if (limit.timedOut) {
+					return { text: `robot_hand copied the command to the clipboard and waited ${waitWords(waitMs)}, but had no word from the user; whether it ran is unknown. ${REPORT_IT}`, run: "unknown" };
+				}
+				if (signal?.aborted) return { text: "The turn was aborted after the user copied the command; whether it ran is unknown.", run: "aborted" };
+				return { text: `The user copied the command to the clipboard but did not run it; nothing ran. ${REPORT_IT}`, run: "not-run" };
+			} finally {
+				limit.dispose();
+			}
+		};
+
+		const waitForPane = async (run: HerdrRun, signal: AbortSignal | undefined, waitMs: number): Promise<Waited> => {
+			const limit = deadline(signal, waitMs);
+			try {
+				for (let ticks = 1; ; ticks++) {
+					await sleep(WATCH_MS, undefined, { signal: limit.signal }).catch(() => undefined);
+					if (limit.signal.aborted) break;
+					let outcome: Awaited<ReturnType<typeof checkRun>>;
+					try {
+						outcome = await checkRun(exec, run, ticks % PANE_CHECK_EVERY === 0);
+					} catch (error) {
+						return { text: lostText(run, error), run: "unknown" };
+					}
+					if (!outcome) continue;
+					await cleanup(run);
+					return { text: outcomeText(outcome, run.command), run: outcome.kind === "finished" ? "ran" : outcome.kind === "cancelled" ? "not-run" : "unknown" };
+				}
+				if (!limit.timedOut) {
+					// An aborted turn does not close the session, so the pane reports back as it does in a main session.
+					watchInBackground(run);
+					return { text: `The turn was aborted while \`${run.command}\` waited in Herdr pane ${run.paneId}; when it finishes, the pane closes and its output arrives as a new message.`, run: "aborted" };
+				}
+				// The wrapper writes `ran` as the command starts: without it the user never pressed Enter there.
+				if (!existsSync(join(run.dir, "ran"))) {
+					await exec(["pane", "close", run.paneId]);
+					await cleanup(run);
+					return {
+						text: `robot_hand waited ${waitWords(waitMs)} and the user never started \`${run.command}\` in Herdr pane ${run.paneId}, so it closed that pane; nothing ran. ${REPORT_IT}`,
+						run: "not-run",
+					};
+				}
+				return {
+					text: `robot_hand waited ${waitWords(waitMs)}; \`${run.command}\` is still running in Herdr pane ${run.paneId}, and its result will not reach you. This session closes when your turn ends: put the command, the pane, and that its result is unknown in your final report for your caller.`,
+					run: "running",
+				};
+			} finally {
+				limit.dispose();
+			}
+		};
+
 		pi.on("session_shutdown", () => {
+			promptWait?.({ kind: "aborted" });
+			promptWait = undefined;
 			holdForPrompt = false;
 			failedProviders.clear();
 			if (timer) clearInterval(timer);
@@ -257,7 +410,7 @@ export function createRobotHand(
 			name: "robot_hand",
 			label: "Robot Hand",
 			description:
-				"Hand off one command for the user to run via Pi prompt, clipboard or a Herdr pane. Returns their choice, not execution. Output from the prompt or finished Herdr pane returns as a message; the pane closes. In the terminal, e checks the command and scripts against your reason; configured Jev (TypeSafe) also checks automatically. Results include verdicts; the user can refuse a mismatch.",
+				"Hand off one command for the user to run via Pi prompt, clipboard or a Herdr pane. Returns their choice, not execution; in an auto-exit subagent it waits for the run and returns its output. Output from the prompt or finished Herdr pane returns as a message; the pane closes. In the terminal, e checks the command and scripts against your reason; configured Jev (TypeSafe) also checks automatically. Results include verdicts; the user can refuse a mismatch.",
 			promptSnippet: "Hand the user a command to run",
 			promptGuidelines: [
 				"Use robot_hand for commands the user must or asks to run: /reload, interactive/sudo, or guard-blocked commands. Give one command and explain all its actions and purpose in the user's language.",
@@ -273,6 +426,13 @@ export function createRobotHand(
 					throw new Error("robot_hand needs an interactive pi UI; show the command to the user in chat instead.");
 				}
 				const offer = toOffer(params.command, params.kind);
+				// Checked per call: the session's kind comes from its launch environment.
+				const closing = closesWithTurn(env);
+				if (closing && offer.kind === "pi") {
+					throw new Error(
+						`This session closes when your turn ends, and a pi command in its prompt runs only after the turn, when no one is left to read it. Do not hand \`${offer.command}\` here: put it, and why it must run, in your final report for your caller.`,
+					);
+				}
 				const text = promptText(offer);
 				const piPane = env.HERDR_PANE_ID;
 				const reach = {
@@ -316,24 +476,43 @@ export function createRobotHand(
 					const cancelledRemotely = dialog.remoteCancel;
 					const choice = (won === undefined ? undefined : choices[won]?.choice) ?? (refused && !dialog.remote && !cancelledRemotely ? "refuse" : "cancel");
 
+					// A closing session holds the call after placing the command, until the user acts or the wait runs out.
+					const waitMs = closing ? loadWaitMs(settingsPath(agentDir)) : 0;
+					const holding = async (wait: () => Promise<Waited>): Promise<Waited> => {
+						onUpdate?.({ content: [{ type: "text", text: "Waiting for the user to run the command..." }], details: { command: text, status: choice, run: "waiting" } });
+						pi.events.emit("herdr:blocked", { active: true, label: "Waiting for the user to run a command" });
+						try {
+							return await wait();
+						} finally {
+							pi.events.emit("herdr:blocked", { active: false });
+						}
+					};
+					let waited: Waited | undefined;
 					if (choice === "prompt") {
+						const draft = ctx.ui.getEditorText();
 						ctx.ui.setEditorText(text);
-						if (params.kind === "pi") holdForPrompt = true;
-						ctx.ui.notify("Review the command in your prompt and press Enter to run it.", "info");
+						if (closing) waited = await holding(() => waitForPrompt(offer, text, draft, signal, waitMs, ctx));
+						else {
+							if (params.kind === "pi") holdForPrompt = true;
+							ctx.ui.notify("Review the command in your prompt and press Enter to run it.", "info");
+						}
 					} else if (choice === "clipboard") {
 						await copy(offer.command);
 						ctx.ui.notify("Command copied to the clipboard.", "info");
+						if (closing) waited = await holding(() => waitForWord(signal, waitMs, ctx));
 					} else if ((choice === "herdr-type" || choice === "herdr-run") && piPane) {
 						const run = await startRun(exec, { piPane, cwd: ctx.cwd, tmp, command: offer.command, type: choice === "herdr-type", shell: findShell(env.PATH), answerId: dialog.answerId });
-						runs.set(run.token, { run, ticks: 0, busy: false });
-						timer ??= setInterval(watch, WATCH_MS);
+						if (closing) waited = await holding(() => waitForPane(run, signal, waitMs));
+						else watchInBackground(run);
 					}
 					const summary = [jevChecked, checked].map((result) => (result ? `\n\n${checkSummary(result)}` : "")).join("") + (unread?.length ? `\n\n${unreadSummary(unread)}` : "");
+					const said = waited?.text ?? (cancelledRemotely ? REMOTE_CANCEL_TEXT : resultText(choice, offer));
 					return {
-						content: [{ type: "text", text: `${cancelledRemotely ? REMOTE_CANCEL_TEXT : resultText(choice, offer)}${summary}` }],
+						content: [{ type: "text", text: `${said}${summary}` }],
 						details: {
 							command: text,
 							status: choice,
+							...(waited ? { run: waited.run } : {}),
 							...(dialog.remote ? { answeredFrom: "browser" } : {}),
 							...(cancelledRemotely ? { cancelledFrom: "remote" } : {}),
 							...(checked ? { check: { model: checked.model, verdict: checked.verdict } } : {}),
@@ -341,8 +520,8 @@ export function createRobotHand(
 							...(unread?.length ? { unread: unread.length } : {}),
 						} satisfies HandDetails,
 						// The next move is the user's; a follow-up from the agent would only talk over it. After a decline or
-						// refusal the agent answers.
-						terminate: choice !== "cancel" && choice !== "refuse",
+						// refusal the agent answers. A closing session's agent always goes on: its next message is its report.
+						terminate: !closing && choice !== "cancel" && choice !== "refuse",
 					};
 				} finally {
 					dialog.dispose();
@@ -367,6 +546,10 @@ export function createRobotHand(
 				const checked =
 					checks.map((check) => theme.fg("dim", ` · checked by ${check.model}: ${check.verdict}`)).join("") +
 					(details.unread ? theme.fg("warning", ` · ${details.unread} not read by the checks`) : "");
+				if (details.run) {
+					const shown = RUN_SHOWN[details.run];
+					return new Text(`${shown.ok ? theme.fg("success", "✓ ") + shown.text : theme.fg(shown.dim ? "dim" : "warning", shown.text)}${checked}`, 0, 0);
+				}
 				if (details.status === "prompt") return new Text(`${theme.fg("success", "✓ ")}In your prompt — press Enter to run it${checked}`, 0, 0);
 				if (details.status === "clipboard") return new Text(`${theme.fg("success", "✓ ")}Copied to your clipboard${checked}`, 0, 0);
 				if (details.status === "herdr-type") return new Text(`${theme.fg("success", "✓ ")}In a new Herdr pane — press Enter there to run it${checked}`, 0, 0);

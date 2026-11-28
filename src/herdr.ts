@@ -67,7 +67,12 @@ export function sliceOutput(screen: string, token: string): string {
 	const lines = screen.split("\n");
 	const start = lines.findLastIndex((line) => line.trim() === startMarker(token));
 	const end = lines.findLastIndex((line) => line.trim() === endMarker(token));
-	let body = start === -1 ? lines : lines.slice(start + 1, end > start ? end : undefined);
+	return trimOutput(start === -1 ? lines : lines.slice(start + 1, end > start ? end : undefined));
+}
+
+/** The last MAX_OUTPUT_LINES lines and MAX_OUTPUT_CHARS characters, without trailing blank lines, marked when cut. */
+export function trimOutput(lines: string[]): string {
+	let body = lines;
 	while (body.length > 0 && body[body.length - 1]?.trim() === "") body = body.slice(0, -1);
 	let text = body.slice(-MAX_OUTPUT_LINES).join("\n");
 	if (text.length > MAX_OUTPUT_CHARS) text = text.slice(-MAX_OUTPUT_CHARS);
