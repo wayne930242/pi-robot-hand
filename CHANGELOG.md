@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.9.0
+
+- A subagent that closes when its turn ends (`PI_SUBAGENT_AUTO_EXIT=1`, or a persistent specialist with `PI_SUBAGENT_PERSISTENT=1`) no longer loses a handed command. Before, `robot_hand` placed the command and returned at once, the turn ended, the child closed with its pane, and the command and its output were lost. There `robot_hand` now holds its call after placing the command, until the user acts or the wait runs out, and the result carries the outcome; the agent goes on to write its report:
+  - **Prompt**: the user's `!` run is taken through `user_bash` and run with pi's local backend (live output kept); the output and exit code come back in the result. A message the user sends instead ends the wait and reports that no run was seen.
+  - **Clipboard**: after copying, a one-line box asks whether the user ran it; Enter sends a note or the output, Esc says it did not run.
+  - **Herdr pane**: the pane's output and exit code come back in the result instead of a follow-up message.
+  - **A pi command** (`/reload`) is refused, and the agent is told to put it in its final report.
+  - The wait is 30 minutes; set `subagentWaitMinutes` in `~/.pi/agent/robot-hand.json`. When it runs out, "nothing ran" is said only when robot_hand's own take-back won: a prompt that still holds the exact command handed over gets the user's draft back, and a Herdr command that never started is withdrawn (an atomic `armed` → `retracted` rename the pane's wrapper races with its own `armed` → `started`) and its pane closed, a failed close reported. A command that started first is waited for to its end; anything robot_hand cannot prove is reported as unknown, and the agent is told to put the command in its final report for its caller.
+  - Limit: pi gives an extension no identity for the text it put in the prompt, so an edited command is left there (reported unknown) and can still be run after the wait; its output then reaches no one. Pi also takes the first `user_bash` handler's backend and fires no event when a `!` run ends during a turn, so a run another extension's backend takes is not seen (reported unknown, never "not run").
+  - Every herdr call in such a session is bounded to 10 seconds and the wait's abort signal; a main session's herdr calls are unchanged.
+- `secret_drop` in such a session stops waiting for the apply command after the same `subagentWaitMinutes`, withdraws the staged value, and tells the agent to report that the secret still has to be entered.
+- `secret_drop` apply protocol, in every session (main sessions included): the apply command claims the staged value by renaming it to `<staged>.claimed.<pid>` (the `{secret}` path a `format: "command"` command gets is that claimed path), and secret_drop's withdrawal on timeout or abort renames it too, so exactly one wins and an apply that started is never reported as not applied. Only the run that won the claim publishes `<staged>.result`, through a temporary file and a rename; a second run of the same command reports to its own terminal only. A report that cannot be read, a successful apply whose report could not be written, or a claimant that died without reporting is `unknown`: the value stays redacted and the destination is registered as protected, instead of "apply failed, retry".
+- A long-lived main session's `robot_hand` still returns as soon as the command is placed.
+
 ## 0.8.3
 
 - Shortened the instructions for `robot_hand` and `secret_drop`. Command handoff, user confirmation and secret handling are unchanged.

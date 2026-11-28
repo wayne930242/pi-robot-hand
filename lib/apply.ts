@@ -5,8 +5,9 @@
  */
 
 import { spawn } from "node:child_process";
-import { open, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { open, readFile, rm, stat } from "node:fs/promises";
 import { parseArgs } from "node:util";
+import { runClaimed } from "./claim.ts";
 import { checkValue, describePlacement, ENV_QUOTES, type EnvQuote, type Placement, validatePlacement } from "./placement.ts";
 import { shellQuote } from "./shell.ts";
 import { parseFileMode, readExisting, writeSecret } from "./write.ts";
@@ -124,41 +125,31 @@ async function main() {
 		return;
 	}
 	const [format, ...args] = positionals;
-	const resultFile = `${staged}.result`;
 	let value = "";
-	// The run claims the staged value by renaming it, racing secret_drop's withdrawal (retractStaged): a rename is
-	// atomic, so the value is either applied by this run or withdrawn, never both. The pid in the name tells
-	// secret_drop whether a run that claimed it still runs.
-	const claimed = `${staged}.claimed.${process.pid}`;
-	try {
-		await rename(staged, claimed);
-	} catch {
+	const outcome = await runClaimed(
+		staged,
+		process.pid,
+		async (claimed) => {
+			value = await readFile(claimed, "utf8");
+			return apply(format, args, values, claimed, value);
+		},
+		(error) => redact(value, (error as Error).message),
+		wipe,
+	);
+	if (outcome.kind === "lost") {
 		// Not this run's value: it was applied, is being applied, or was withdrawn. Its report belongs to the run that
 		// claimed it, so this one tells only its own terminal.
 		console.error("✗ secret-drop: staged secret not found; it was already applied or discarded. Call secret_drop again.");
 		process.exitCode = 1;
 		return;
 	}
-	// The report appears whole, through a rename, so secret_drop never reads it half-written.
-	const publish = async (result: { ok: boolean; message: string }): Promise<void> => {
-		const temp = `${staged}.result.${process.pid}.tmp`;
-		await writeFile(temp, JSON.stringify(result), { mode: 0o600 });
-		await rename(temp, resultFile);
-	};
-	try {
-		value = await readFile(claimed, "utf8");
-		const message = await apply(format, args, values, claimed, value);
-		await publish({ ok: true, message });
-		console.log(`✓ secret-drop: ${message}`);
-	} catch (error) {
-		const message = redact(value, (error as Error).message);
-		// A report that cannot be written leaves secret_drop to call the outcome unknown.
-		await publish({ ok: false, message }).catch(() => undefined);
-		console.error(`✗ secret-drop: ${message}`);
+	if (outcome.kind === "failed") {
+		console.error(`✗ secret-drop: ${outcome.message}`);
 		process.exitCode = 1;
-	} finally {
-		await wipe(claimed);
+		return;
 	}
+	console.log(`✓ secret-drop: ${outcome.message}`);
+	if (!outcome.published) console.error("⚠ secret-drop: applied, but the report for the agent could not be written; it will hear the outcome is unknown.");
 }
 
 await main();
