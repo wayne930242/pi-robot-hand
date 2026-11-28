@@ -147,5 +147,29 @@ test("waitForResult waits while the claiming run lives, and calls a run that die
 	const dead = setup();
 	const gone = spawnSync("sh", ["-c", "echo $$"], { encoding: "utf8" }).stdout.trim();
 	renameSync(dead.staged, `${dead.staged}.claimed.${gone}`);
-	assert.deepEqual(await waitForResult(dead.staged, undefined, 10), { ok: false, unknown: true, message: "the apply command started but ended without reporting" });
+	assert.deepEqual(await waitForResult(dead.staged, undefined, 10), { ok: false, unknown: true, message: "it ended without reporting" });
+});
+
+test("only the run that claimed the value reports: a second run leaves the first run's report alone", () => {
+	const { dir, staged } = setup();
+	const line = buildApplyCommand(script, staged, { format: "placement", destination: join(dir, "k"), placement: { mode: "file" } }, dir);
+	assert.equal(runPrefilled(line, dir).status, 0);
+	const first = readFileSync(`${staged}.result`, "utf8");
+	assert.equal(runPrefilled(line, dir).status, 1);
+	assert.equal(readFileSync(`${staged}.result`, "utf8"), first);
+	assert.equal(JSON.parse(first).ok, true);
+	assert.deepEqual(readdirSync(dir).sort(), ["k", "staged.result"], "the report is published whole, with no temporary left");
+});
+
+test("a report that cannot be read, or a value gone without a report, is unknown, never a failure to retry", async () => {
+	const half = setup();
+	renameSync(half.staged, `${half.staged}.claimed.1`);
+	writeFileSync(`${half.staged}.result`, '{"ok":tr');
+	assert.equal((await waitForResult(half.staged, undefined, 10))?.unknown, true);
+
+	const gone = setup();
+	renameSync(gone.staged, join(gone.dir, "elsewhere"));
+	const result = await waitForResult(gone.staged, undefined, 10);
+	assert.equal(result?.unknown, true);
+	assert.equal(result?.ok, false);
 });

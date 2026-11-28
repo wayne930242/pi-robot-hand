@@ -52,9 +52,11 @@ export function promptRunText(run: PromptRun, offered: string, waitMs: number): 
 		return `robot_hand waited ${waitWords(waitMs)} and saw no run of \`${shown}\` from the prompt. It took the command back out of the prompt, so nothing ran. ${REPORT_IT}`;
 	}
 	if (run.kind === "gone") {
-		return `robot_hand waited ${waitWords(waitMs)} for \`${shown}\`; the command is no longer in the prompt and robot_hand saw no run of it, so whether it ran is unknown. ${REPORT_IT}`;
+		return `robot_hand waited ${waitWords(waitMs)} for \`${shown}\`; the prompt no longer holds the command as handed over, and robot_hand saw no run of it, so whether it ran is unknown. Any edited line in the prompt was left alone. ${REPORT_IT}`;
 	}
-	if (run.kind === "message") return `The user sent a message instead of running \`${shown}\`; nothing ran. Read their message and respond to it.`;
+	if (run.kind === "message") {
+		return `The user sent a message while \`${shown}\` waited in the prompt, and robot_hand saw no run of it, so whether it ran is unknown. Read their message and respond to it.`;
+	}
 	if (run.kind === "aborted") {
 		return `The turn was aborted while \`${shown}\` waited in the prompt. It is still there and runs only when the user presses Enter; its output then returns as a new message.`;
 	}

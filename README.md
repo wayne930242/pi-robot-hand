@@ -82,12 +82,12 @@ The pane runs the command with your `PATH` but without your `.zshrc`, so shell a
 
 A subagent launched with auto-exit (`PI_SUBAGENT_AUTO_EXIT=1`, set by pi-herdr-agents and Straw Boss) shuts down as its turn ends, and a persistent specialist (`PI_SUBAGENT_PERSISTENT=1`) reports its task done there. A command handed over and left for later would run after the session stopped listening, so there `robot_hand` holds its call after placing the command, until you act or the wait runs out, and the agent gets the outcome in the tool result:
 
-- **Prompt**: press Enter on the `!` command as usual, edited or not. The output still shows live, and it also goes back in the result. A message you send instead ends the wait.
+- **Prompt**: press Enter on the `!` command as usual, edited or not. The output still shows live, and it also goes back in the result. A message you send instead ends the wait, and the agent hears that no run was seen.
 - **Clipboard**: after copying, a one-line box asks whether you ran it; Enter sends a note or the pasted output, Esc says you did not.
 - **Herdr pane**: the result carries the pane's output and exit code, as the message would in a main session.
 - **A pi command** such as `/reload` runs only after the turn, so the tool refuses it there and tells the agent to put it in its final report.
 
-The wait is 30 minutes; set `"subagentWaitMinutes"` in `~/.pi/agent/robot-hand.json` to change it. When it runs out, a command still in the prompt, edited or not, is taken back out (your draft returns), a Herdr pane whose command never started is withdrawn and closed, and the agent is told nothing ran and to put the command in its final report for its caller. "Nothing ran" is said only when that take-back won: a command you already started, in the prompt or the pane, is waited for to its end, and when the prompt no longer holds the command and no run of it was seen, the agent reports the outcome as unknown. A long-lived session keeps returning as soon as the command is placed.
+The wait is 30 minutes; set `"subagentWaitMinutes"` in `~/.pi/agent/robot-hand.json` to change it. When it runs out, a command still in the prompt exactly as handed over is taken back out (your draft returns), a Herdr pane whose command never started is withdrawn and closed, and the agent is told nothing ran and to put the command in its final report for its caller. "Nothing ran" is said only when that take-back won: a command you already started, in the prompt or the pane, is waited for to its end, and when the prompt no longer holds the command as handed over (you edited it, or typed something else) and no run of it was seen, the prompt is left alone and the agent reports the outcome as unknown. A long-lived session keeps returning as soon as the command is placed.
 
 ## `!` follow-up
 

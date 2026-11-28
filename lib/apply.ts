@@ -131,18 +131,29 @@ async function main() {
 	// secret_drop whether a run that claimed it still runs.
 	const claimed = `${staged}.claimed.${process.pid}`;
 	try {
-		try {
-			await rename(staged, claimed);
-			value = await readFile(claimed, "utf8");
-		} catch {
-			throw new Error("staged secret not found; it was already applied or discarded. Call secret_drop again.");
-		}
+		await rename(staged, claimed);
+	} catch {
+		// Not this run's value: it was applied, is being applied, or was withdrawn. Its report belongs to the run that
+		// claimed it, so this one tells only its own terminal.
+		console.error("✗ secret-drop: staged secret not found; it was already applied or discarded. Call secret_drop again.");
+		process.exitCode = 1;
+		return;
+	}
+	// The report appears whole, through a rename, so secret_drop never reads it half-written.
+	const publish = async (result: { ok: boolean; message: string }): Promise<void> => {
+		const temp = `${staged}.result.${process.pid}.tmp`;
+		await writeFile(temp, JSON.stringify(result), { mode: 0o600 });
+		await rename(temp, resultFile);
+	};
+	try {
+		value = await readFile(claimed, "utf8");
 		const message = await apply(format, args, values, claimed, value);
-		await writeFile(resultFile, JSON.stringify({ ok: true, message }), { mode: 0o600 });
+		await publish({ ok: true, message });
 		console.log(`✓ secret-drop: ${message}`);
 	} catch (error) {
 		const message = redact(value, (error as Error).message);
-		await writeFile(resultFile, JSON.stringify({ ok: false, message }), { mode: 0o600 }).catch(() => undefined);
+		// A report that cannot be written leaves secret_drop to call the outcome unknown.
+		await publish({ ok: false, message }).catch(() => undefined);
 		console.error(`✗ secret-drop: ${message}`);
 		process.exitCode = 1;
 	} finally {

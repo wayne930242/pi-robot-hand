@@ -119,31 +119,39 @@ async function exists(path: string): Promise<boolean> {
 }
 
 /**
- * Wait until the apply script reports on `staged`. Resolves null when `signal` aborts. A value that disappears
- * unclaimed was removed from outside; one whose claiming run ended without a report is `unknown`.
+ * Wait until the apply script reports on `staged`. Resolves null when `signal` aborts. A report that cannot be read,
+ * or a value gone with no run left to report on it, is `unknown`: it may have been applied.
  */
 export async function waitForResult(staged: string, signal: AbortSignal | undefined, pollMs = 250): Promise<ApplyResult | null> {
 	const resultFile = `${staged}.result`;
 	const read = async (): Promise<ApplyResult | undefined> => {
+		let text: string;
 		try {
-			const parsed = JSON.parse(await readFile(resultFile, "utf8")) as ApplyResult;
-			return { ok: parsed.ok === true, message: String(parsed.message) };
+			text = await readFile(resultFile, "utf8");
 		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-			return undefined;
+			if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+			return { ok: false, unknown: true, message: `its report could not be read (${(error as Error).message})` };
+		}
+		try {
+			const parsed = JSON.parse(text) as Partial<ApplyResult>;
+			if (typeof parsed.ok !== "boolean" || typeof parsed.message !== "string") throw new Error("not a report");
+			return { ok: parsed.ok, message: parsed.message };
+		} catch {
+			return { ok: false, unknown: true, message: "its report could not be read" };
 		}
 	};
 	while (!signal?.aborted) {
 		const result = await read();
 		if (result) return result;
 		if (!(await exists(staged))) {
+			// Only an apply run's claim moves the value (secret_drop's own withdrawal ends its wait first), so a value gone
+			// without a report may have been applied.
 			const pid = await claimant(staged);
 			if (pid === undefined || Number.isNaN(pid) || !isAlive(pid)) {
-				// The run writes its report before it drops its claim, so a report may have landed since the first read.
+				// The run publishes its report before it drops its claim, so a report may have landed since the first read.
 				const late = await read();
 				if (late) return late;
-				if (pid === undefined) return { ok: false, message: "the staged secret disappeared before it was applied" };
-				return { ok: false, unknown: true, message: "the apply command started but ended without reporting" };
+				return { ok: false, unknown: true, message: "it ended without reporting" };
 			}
 		}
 		await new Promise<void>((resolve) => {

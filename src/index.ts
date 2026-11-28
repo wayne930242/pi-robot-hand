@@ -57,7 +57,7 @@ import { closesWithTurn, deadline, loadWaitMs, REPORT_IT, waitWords } from "./wa
 /**
  * In a session that closes with its turn, how the wait after the hand-over ended: `ran` (the result carries the output),
  * `failed`, `noted` (the clipboard user's word), `not-run`, `timeout` (taken back from the prompt), `message` (the user
- * wrote instead), `unknown`, or `aborted` (the turn was aborted; a main-session follow-up applies). A run that started
+ * wrote instead; no run was seen, so whether it ran is unknown), `unknown`, or `aborted` (the turn was aborted; a main-session follow-up applies). A run that started
  * is waited for to its end; `not-run` and `timeout` are said only when robot_hand's own take-back won.
  */
 type RunState = "waiting" | Exclude<PromptRun["kind"], "gone"> | "noted" | "not-run" | "unknown";
@@ -118,7 +118,7 @@ const RUN_SHOWN: Record<RunState, { text: string; ok?: true; dim?: true }> = {
 	failed: { text: "The run failed to start" },
 	"not-run": { text: "Not run — taken back" },
 	timeout: { text: "Not run in time — taken back out of your prompt" },
-	message: { text: "You wrote instead — nothing ran" },
+	message: { text: "You wrote instead — no run of it was seen" },
 	unknown: { text: "Whether it ran is unknown" },
 	aborted: { text: "Turn aborted while the command waited" },
 };
@@ -156,7 +156,14 @@ export function createRobotHand(
 	agentDir: string = getAgentDir(),
 ) {
 	return function robotHand(pi: ExtensionAPI) {
+		// Only a session that closes with its turn bounds herdr calls, since its tool call waits on them; a main session's
+		// calls run as before.
+		const bounded = closesWithTurn(env);
 		const exec: Exec = async (args, options) => {
+			if (!bounded) {
+				const plain = await pi.exec(env.HERDR_BIN_PATH || "herdr", args);
+				return { stdout: plain.stdout, code: plain.code };
+			}
 			const result = await pi.exec(env.HERDR_BIN_PATH || "herdr", args, { timeout: HERDR_TIMEOUT_MS, ...(options?.signal ? { signal: options.signal } : {}) });
 			if (result.killed) throw new Error(options?.signal?.aborted ? "the call was cancelled" : `herdr did not answer within ${HERDR_TIMEOUT_MS / 1000} s`);
 			return { stdout: result.stdout, code: result.code };
@@ -256,10 +263,9 @@ export function createRobotHand(
 				});
 				let ended = run;
 				if (run.kind === "timeout") {
-					// The prompt still holds the command, edited or not, when it holds a `!` line that is not the user's
-					// own draft. Taking it out now, in this tick, wins over any later Enter; anything else stays.
-					const now = ctx.ui.getEditorText();
-					if (now === text || (now.trimStart().startsWith("!") && now !== draft)) ctx.ui.setEditorText(draft);
+					// Only the exact text handed over is provably robot_hand's: taking it out now, in this tick, wins over
+					// any later Enter. An edited line may be the command or the user's own; it stays, and the outcome is unknown.
+					if (ctx.ui.getEditorText() === text) ctx.ui.setEditorText(draft);
 					else ended = { kind: "gone" };
 				}
 				return { text: promptRunText(ended, offer.command, waitMs), run: ended.kind === "gone" ? "unknown" : ended.kind };

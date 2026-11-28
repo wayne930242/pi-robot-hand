@@ -188,7 +188,8 @@ test("a message from the user while the command waits ends the wait", async () =
 	await emit("input", { type: "input", text: "先不要", source: "interactive", streamingBehavior: "steer" });
 	const text = await call;
 	assert.equal(settled(), true);
-	assert.match(textOf(text), /sent a message instead of running `! make deploy`.*nothing ran/s);
+	assert.match(textOf(text), /sent a message while `! make deploy` waited.*whether it ran is unknown/s);
+	assert.doesNotMatch(textOf(text), /nothing ran/);
 });
 
 test("an auto-exit child cannot hand a pi command: it would only run after the session closed", async () => {
@@ -316,23 +317,17 @@ test("secret_drop in an auto-exit child stops waiting for the apply command when
 	}
 });
 
-test("at the timeout an edited command still in the prompt is taken back; an unrelated draft stays and the outcome is unknown", async () => {
-	const edited = start({ command: "sudo reboot", reason: "重開機" }, /prompt/, { editor: "my draft", agentDir: agentDirWith(0.002) });
-	await tick();
-	edited.state.editor = "! sudo reboot now";
-	const taken = await edited.call;
-	assert.equal(edited.state.editor, "my draft", "the edited command cannot be sent after the call returned");
-	assert.match(textOf(taken), /took the command back out of the prompt, so nothing ran/);
-	assert.equal((taken.details as { run?: string }).run, "timeout");
-
-	const replaced = start({ command: "sudo reboot", reason: "重開機" }, /prompt/, { editor: "my draft", agentDir: agentDirWith(0.002) });
-	await tick();
-	replaced.state.editor = "an unrelated note";
-	const left = await replaced.call;
-	assert.equal(replaced.state.editor, "an unrelated note", "a draft that is not the command stays");
-	assert.match(textOf(left), /no longer in the prompt.*unknown/s);
-	assert.doesNotMatch(textOf(left), /nothing ran/);
-	assert.equal((left.details as { run?: string }).run, "unknown");
+test("at the timeout only the command as handed over is taken back; an edited one or an unrelated draft stays, and the outcome is unknown", async () => {
+	for (const typed of ["! sudo reboot now", "an unrelated note"]) {
+		const wait = start({ command: "sudo reboot", reason: "重開機" }, /prompt/, { editor: "my draft", agentDir: agentDirWith(0.002) });
+		await tick();
+		wait.state.editor = typed;
+		const left = await wait.call;
+		assert.equal(wait.state.editor, typed, "a line robot_hand cannot prove it delivered stays");
+		assert.match(textOf(left), /no longer holds the command as handed over.*unknown/s);
+		assert.doesNotMatch(textOf(left), /nothing ran/);
+		assert.equal((left.details as { run?: string }).run, "unknown");
+	}
 });
 
 // What the Herdr wrapper does as the user presses Enter: it starts unless robot_hand withdrew the command first.
@@ -430,5 +425,44 @@ test("secret_drop waits for an apply that started before the timeout instead of 
 			if (value === undefined) delete process.env[key];
 			else process.env[key] = value;
 		}
+	}
+});
+
+test("secret_drop calls a claimed value with no report unknown: it keeps the value redacted and the destination protected", async () => {
+	const agentDir = agentDirWith();
+	const saved = process.env.PI_CODING_AGENT_DIR;
+	process.env.PI_CODING_AGENT_DIR = agentDir;
+	try {
+		let tool: ToolDefinition | undefined;
+		const commands: Record<string, { handler: (args: string, ctx: unknown) => Promise<void> }> = {};
+		secretDrop({ registerTool: (definition: ToolDefinition) => (tool = definition), registerCommand: (name: string, command: never) => (commands[name] = command), on: () => {}, events: createEventBus() } as unknown as ExtensionAPI);
+		let editor = "";
+		const ctx = {
+			hasUI: true,
+			mode: "tui",
+			cwd: agentDir,
+			ui: {
+				custom: async () => ({ kind: "secret", value: "s3cret-value-3" }),
+				getEditorText: () => editor,
+				// An apply run claims the value and dies before it reports.
+				setEditorText: (text: string) => {
+					editor = text;
+					const staged = text.match(/--from (\S+)/)?.[1];
+					if (staged) renameSync(join(agentDir, staged), `${join(agentDir, staged)}.claimed.999999`);
+				},
+				notify: () => {},
+			},
+		} as unknown as ExtensionContext;
+		const destination = join(agentDir, ".env");
+		const params = { label: "Token", instructions: ["Type it"], format: "env", key: "TOKEN", destination };
+		const result = await tool!.execute("call-1", params as never, undefined, undefined, ctx);
+		assert.equal((result.details as { status?: string }).status, "unknown", textOf(result));
+		assert.match(textOf(result), /unknown/);
+		const notes: string[] = [];
+		await commands["secret-drop"]?.handler("", { cwd: agentDir, ui: { notify: (text: string) => notes.push(text) } });
+		assert.match(notes.join("\n"), new RegExp(destination.replace(/[.]/g, "\\.")), "the destination is protected");
+	} finally {
+		if (saved === undefined) delete process.env.PI_CODING_AGENT_DIR;
+		else process.env.PI_CODING_AGENT_DIR = saved;
 	}
 });
