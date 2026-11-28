@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.8.3
+
+- Shortened the instructions for `robot_hand` and `secret_drop`. Command handoff, user confirmation and secret handling are unchanged.
+
 ## 0.8.2
 
 - `secret_drop`: a value whose apply failed, or that was staged and never applied (aborted), stops being redacted when its call ends, unless something applied earlier holds the same value; the failure text is redacted before that. Before, a rejected value stayed in the session's redactor until pi reloaded, so a password the user tried that was an ordinary word (field case: an organisation's name, refused by the directory for its complexity) turned that word into `[REDACTED]` in every later tool result and message of the session, and the agent copied the placeholder into paths and slips.

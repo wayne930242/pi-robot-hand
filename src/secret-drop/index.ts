@@ -39,43 +39,43 @@ interface DropDetails {
 }
 
 const Params = Type.Object({
-	label: Type.String({ description: "What the user should enter, e.g. 'Azure SP client secret for ginlee'. In the user's language." }),
+	label: Type.String({ description: "Which secret to enter, in the user's language." }),
 	instructions: Type.Array(Type.String({ minLength: 1 }), {
 		minItems: 1,
 		maxItems: 10,
 		description:
-			"Numbered steps shown above the input, in the user's language, so they can get the value without asking: where to go (exact URL or menu path), what to click and fill in (name, scope, permissions, expiration), and what to copy. For a value the user already knows, one step saying which one to type.",
+			"Numbered steps: exact URL/menu, clicks and fields (name, scope, permissions, expiration), what to copy. If already known, say which value to enter.",
 	}),
-	url: Type.Optional(Type.String({ description: "The page where the user creates or finds the secret, shown as a link." })),
+	url: Type.Optional(Type.String({ description: "Link to create or find the secret." })),
 	format: Type.Optional(
 		StringEnum(["env", "regex", "file", "command"] as const, {
 			description:
-				"env: set KEY=value in `destination` (replaces existing KEY lines or appends). regex: replace capture group 1 (or the whole match) of `regex` in an existing `destination`. file: the whole `destination` is the secret. command: run `command` with {secret} replaced by the staged file path. Default: env when `key` is set, command when `command` is set, otherwise file.",
+				"env: replace or append KEY=value. regex: replace group 1 or whole match in existing file. file: whole file. command: consume staged file. Default: env if key, command if command, else file.",
 		}),
 	),
 	destination: Type.Optional(
 		Type.String({
 			description:
-				"env/regex/file: file the secret goes into. Relative to the working directory; ~ expands. This tool never opens it; the user's apply command writes it.",
+				"env/regex/file target, cwd-relative or with ~; written by user-run apply command.",
 		}),
 	),
 	key: Type.Optional(Type.String({ description: "env: variable name." })),
 	quote: Type.Optional(StringEnum(["auto", "none", "single", "double"] as const, { description: "env: value quoting. Default auto." })),
-	regex: Type.Optional(Type.String({ description: "regex: JavaScript regex locating the secret slot." })),
+	regex: Type.Optional(Type.String({ description: "JavaScript regex for the secret slot." })),
 	flags: Type.Optional(Type.String({ description: "regex: flags such as 'm' or 'g'." })),
 	fileMode: Type.Optional(
-		Type.String({ description: "env/regex/file: octal permissions such as '600'. Default: 600 for new files, unchanged otherwise." }),
+		Type.String({ description: "Octal mode; default 600 if new, else unchanged." }),
 	),
 	overwrite: Type.Optional(
 		Type.Boolean({
 			description:
-				"file: allow replacing an existing destination. Use only for single-value files such as keys or password files; change one value in a multi-value file with env or regex.",
+				"file: allow replacing an existing single-secret file. For multi-value files use env/regex.",
 		}),
 	),
 	command: Type.Optional(
 		Type.String({
 			description:
-				"command: shell command that consumes the secret from the file {secret}, e.g. `ansible-vault encrypt_string --stdin-name db_password < {secret} >> vault.yml`. Its stdout is discarded; redirect results into files.",
+				"Shell command consuming the staged file (substitute its path for {secret}). Stdout is discarded; redirect needed output to files.",
 		}),
 	),
 });
@@ -200,14 +200,12 @@ export default function secretDrop(pi: ExtensionAPI) {
 		name: "secret_drop",
 		label: "Secret Drop",
 		description:
-			"Have the user enter a secret without it entering the conversation. The user follows the instructions you give and types it into a masked dialog, or presses Tab to reply instead (a question, or a note such as where the secret already is), which the tool returns; it is staged outside the project, and a `!` apply command is pre-filled in the user's prompt. The tool waits until the user runs that command, then returns the apply script's report: what changed and a length check, never the value. Destinations are protected afterwards: reading or printing them is blocked and the value is redacted from tool output.",
-		promptSnippet: "Have the user put a secret into a file or command without the agent seeing it",
+			"Collect a secret in a masked dialog, or return the user's Tab reply. Stages input outside the project and prefills a `!` apply command; waits for the user to run it. Reports changes and a length check, never the value. After apply, reads/prints of destinations are blocked and tool output redacts the value.",
+		promptSnippet: "Accept a secret without exposing its value to the agent",
 		promptGuidelines: [
-			"Use secret_drop whenever a password, token, key, or other credential must land in a file or be fed to a command; never ask the user to paste secrets into chat.",
-			"Files that hold secrets are consumed by programs, never read or printed by the agent.",
-			"Give secret_drop instructions the user can follow without asking: the exact page or menu, every field to fill in, and what to copy; write them and the label in the user's language.",
-			"When the secret is newly created on a web page and a browser session on the user's signed-in profile is already open to you, ask with your question tool whether to prepare that page up to its final create button, so the user only presses it and copies the value; then make no browser call in that session until the user tells you, when you ask, that the tab is closed, whatever secret_drop returns. Give the URL and steps instead of opening a page that shows an existing secret, and full steps when the user declines.",
-			"When secret_drop returns the user's reply, act on it: answer a question, then call secret_drop again; when they say the secret is already stored somewhere, use that location instead of asking again, without reading the value.",
+			"Use secret_drop for any credential going to a file or command. Never ask for secrets in chat; let programs consume secret files without reading or printing them yourself.",
+			"Use the user's language for label and complete instructions. For new browser-created secrets, if their signed-in profile is already open to you, ask with your question tool to prepare up to the final Create button. The user presses it and copies the value. Make no further browser calls in that session, whatever secret_drop returns, until the user confirms through your question tool that the tab is closed. For existing secrets give URL and steps; never open the value page. If declined, give full steps.",
+			"On a Tab question, answer and call secret_drop again. If they name an existing storage location, use it without reading the value; do not ask again.",
 		],
 		parameters: Params,
 		executionMode: "sequential",

@@ -64,19 +64,19 @@ const PANE_CHECK_EVERY = 6;
 
 const Params = Type.Object({
 	command: Type.String({
-		description: "The command to hand over. kind=shell: a shell command without a leading `!`. kind=pi: a pi slash command such as `/reload`.",
+		description: "Shell command without `!`, or Pi slash command (kind: pi).",
 	}),
-	reason: Type.String({ description: "One short line telling the user why they should run it, in the user's language." }),
+	reason: Type.String({ description: "One short line: actions and purpose, in the user's language." }),
 	kind: Type.Optional(
 		StringEnum(["shell", "pi"] as const, {
 			description:
-				"shell: goes to the prompt as `! command` (output returns to the conversation), the clipboard, or a new Herdr pane. pi: a pi slash command, placed in the prompt as-is. Default shell.",
+				"shell (default): prompt as `! command`, clipboard or Herdr. pi: prompt as-is.",
 		}),
 	),
 	default: Type.Optional(
 		StringEnum(["prompt", "clipboard", "herdr-type", "herdr-run"] as const, {
 			description:
-				"The option the selector starts on. prompt (default): pi's `!`, which has no terminal for input. For interactive commands (password or sudo prompts, confirmations, ssh, full-screen programs) use herdr-type, which opens a real terminal pane; outside Herdr it falls back to clipboard, then prompt. herdr-run starts the command in the pane at once.",
+				"Initial selection: prompt (default, no TTY for `!`), clipboard, herdr-type (TTY, falls back to clipboard then prompt), herdr-run (start immediately on selection).",
 		}),
 	),
 });
@@ -257,15 +257,13 @@ export function createRobotHand(
 			name: "robot_hand",
 			label: "Robot Hand",
 			description:
-				"Hand the user a command to run themselves. The user sees the command and the reason, then puts it in their pi prompt (a shell command becomes `! command`, whose output returns to the conversation when they press Enter), copies it to the clipboard, sends it to a new Herdr pane (closed when it finishes, its output returning as a message), or declines. In the terminal the user can first have another model check the command against your reason, and Jev (TypeSafe) checks it automatically when configured; the result then includes each verdict, and after a mismatch the user can decline with that as the reason. The tool returns the user's choice; it never runs the command.",
-			promptSnippet: "Hand the user a command to run themselves, via their pi prompt, clipboard, or a Herdr pane",
+				"Hand off one command for the user to run via Pi prompt, clipboard or a Herdr pane. Returns their choice, not execution. Output from the prompt or finished Herdr pane returns as a message; the pane closes. In the terminal, e checks the command and scripts against your reason; configured Jev (TypeSafe) also checks automatically. Results include verdicts; the user can refuse a mismatch.",
+			promptSnippet: "Hand the user a command to run",
 			promptGuidelines: [
-				"Use robot_hand when the user has to run a command themselves: pi slash commands such as /reload, interactive or sudo commands, commands a guard blocked, or anything they asked to run on their own.",
-				"Pass one command per robot_hand call and write the reason in the user's language.",
-				"Make the robot_hand reason say what the command does and what it is for: the user can press e to have another model check the command and the scripts it runs against that reason.",
-				"Set robot_hand `default` to herdr-type for a command that needs terminal input (password, sudo, confirmation, ssh, a full-screen program); pi's `!` gives it no terminal.",
-				"After robot_hand places, copies, or sends a command, nothing has run yet: wait for the user or the result message instead of assuming the result.",
-				"After the user refuses a robot_hand command as a mismatch, either change the command or hand it again with a reason that states all it does, as the result says; never reword the reason only to pass the check.",
+				"Use robot_hand for commands the user must or asks to run: /reload, interactive/sudo, or guard-blocked commands. Give one command and explain all its actions and purpose in the user's language.",
+				"Set default: herdr-type when input needs a TTY (password, sudo, confirmation, ssh, full-screen); Pi's ! has no TTY.",
+				"Placement is not execution evidence. Wait for the user or the result message.",
+				"If refused as a mismatch, change the command or offer it again with a reason covering everything it does, including the finding. Never reword only to pass the check.",
 			],
 			parameters: Params,
 			executionMode: "sequential",
